@@ -44,8 +44,8 @@ import {
 import { deskProjects, handleDeskAttachCmd, handleDeskCmd, handleDeskSlaCmd, resetDeskProjectsCache } from "./desk.ts";
 import {
   anonSessionGate, authSession, dropSession, isAdminEmail, mintSession,
-  orgEmailOk, peekSession, sessionPublic, setEnforceFlag, startEmailCode, verifyEmailCode,
-  verifyGoogleIdToken,
+  orgEmailOk, peekSession, sessionPublic, sessionsEnforced, setEnforceFlag,
+  startEmailCode, verifyEmailCode, verifyGoogleIdToken,
 } from "./auth.ts";
 
 const ALLOWED_HOST = /(^|\.)atlassian\.net$/i;
@@ -135,11 +135,19 @@ function applyCors(request: Request, resp: Response): Response {
   return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
 }
 
-/* ── per-client rate limiting (plain in-memory buckets) ───────────────
-   Best-effort: counters live per val isolate and reset on restart, so
-   this blunts floods and runaway loops rather than being a hard global
-   quota. Read scopes get generous budgets so normal page loads (a
-   master-all refresh fans out one request per board) never trip them. */
+/* ── two-tier rate limiting (30 Nov round 3) ──────────────────────────
+   Tier 1 — per-instance in-memory buckets (fast, best-effort): blunts
+   floods and runaway loops inside one val isolate.
+   Tier 2 — centralized blob-backed fixed-window budget for the
+   abuse-critical scopes. Live probing (22 requests with rotating spoofed
+   sources) proved Tier 1 alone cannot produce a global budget on Val
+   Town's multi-isolate runtime, so the scopes that matter for account
+   security (Google sign-in, email-code sending + verification, session
+   commands, admin writes) are ALSO bounded account-wide.
+   Tier 2 counters are approximate under concurrent writes (read-modify-
+   write, no lost-lock) and fail OPEN on storage outage — throttling is
+   protection, not authentication; the in-memory tier still applies. Data
+   read scopes stay Tier-1-only so a page view never pays a blob write. */
 const RATE_LIMITS: Record<string, { limit: number; windowMs: number }> = {
   proxy: { limit: 240, windowMs: 60_000 },
   board: { limit: 120, windowMs: 60_000 },
@@ -178,9 +186,110 @@ const AUTH_SCOPE_CMDS = new Set([
   'auth:google', 'auth:email-start', 'auth:email-verify',
   'auth:whoami', 'auth:signout', 'auth:enforce',
 ]);
+/* Tier 2 (centralized) storage + scope set */
+const RL_GLOBAL_KEY = "jirapulse_rl_global_v1";
+const GLOBAL_SCOPES = new Set(["write", "authGoogle", "authEmailStart", "authEmailVerify", "auth"]);
+async function globalLimit(identity: string, scope: string, limit: number, windowMs: number): Promise<boolean> {
+  if (!GLOBAL_SCOPES.has(scope)) return false;
+  try {
+    const now = Date.now();
+    const map = ((await blob.getJSON(RL_GLOBAL_KEY)) || {}) as Record<string, { n: number; resetAt: number }>;
+    for (const k of Object.keys(map)) if (map[k].resetAt <= now) delete map[k];
+    const key = identity + '|' + scope;
+    const b = map[key];
+    if (!b || b.resetAt <= now) {
+      map[key] = { n: 1, resetAt: now + windowMs };
+      await blob.setJSON(RL_GLOBAL_KEY, map);
+      return false;
+    }
+    b.n += 1;
+    await blob.setJSON(RL_GLOBAL_KEY, map);
+    return b.n > limit;
+  } catch {
+    return false;   /* storage outage → Tier 2 disabled (open); Tier 1 still applies */
+  }
+}
+/* 30 Nov round 3 — trusted forwarded-IP handling.
+   Val Town serves the val behind Cloudflare: the INGRESS appends its own
+   hop at the very END of X-Forwarded-For, so the rightmost entry is the
+   platform's edge IP — SHARED by every caller (taking it would funnel all
+   users into one abuse bucket). The entry added just BEFORE the platform
+   hops is the true client IP, appended by trusted infrastructure and
+   therefore NOT controllable by the caller. Rule: walk the chain from the
+   right, skip hops inside the platform's published edge ranges, and use
+   the first remaining value. Client-supplied values sit to the LEFT and
+   can never reach the trusted zone. If every value is a platform hop
+   (junk crafted from edge ranges), the identity degrades to the SHARED
+   'ip:unknown' bucket — throttled together, never unlimited. x-real-ip is
+   only consulted when no XFF chain exists (the edge strips caller-set
+   values — verified live: a spoofed x-real-ip arrived as null). */
+const TRUSTED_EDGE_CIDRS = [
+  /* Cloudflare published ranges (Val Town's edge) */
+  '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+  '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+  '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+  '172.64.0.0/13', '131.0.72.0/22',
+  '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32',
+  '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+];
+function parseIpBytes(ip: string): number[] | null {
+  if (ip.includes(':')) {
+    const parts = ip.split('::');
+    if (parts.length > 2) return null;
+    const head = parts[0] ? parts[0].split(':') : [];
+    const tail = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+    const fill = 8 - head.length - tail.length;
+    if (parts.length === 2 && fill < 1) return null;
+    const groups: string[] = parts.length === 2 ? [...head, ...Array(fill).fill('0'), ...tail] : head;
+    if (groups.length !== 8) return null;
+    const bytes: number[] = [];
+    for (const g of groups) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null;
+      const v = parseInt(g, 16);
+      bytes.push((v >> 8) & 0xff, v & 0xff);
+    }
+    return bytes;
+  }
+  const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  const b = m.slice(1).map(Number);
+  if (b.some((x) => x > 255)) return null;
+  return b;
+}
+function ipInCidr(ip: string, cidr: string): boolean {
+  const slash = cidr.indexOf('/');
+  const range = slash < 0 ? cidr : cidr.slice(0, slash);
+  const bits = slash < 0 ? (range.includes(':') ? 128 : 32) : Number(cidr.slice(slash + 1));
+  const p = parseIpBytes(ip), c = parseIpBytes(range);
+  if (!p || !c || p.length !== c.length) return false;
+  for (let i = 0; i < p.length; i++) {
+    const lo = i * 8;
+    if (bits >= lo + 8) {
+      if (p[i] !== c[i]) return false;
+    } else if (bits > lo) {
+      const mask = (0xff << (8 - (bits - lo))) & 0xff;
+      return (p[i] & mask) === (c[i] & mask);
+    } else break;
+  }
+  return true;
+}
+function isTrustedEdgeIp(ip: string): boolean {
+  for (const cidr of TRUSTED_EDGE_CIDRS) if (ipInCidr(ip, cidr)) return true;
+  return false;
+}
 function clientIpIdentity(request: Request): string {
-  const ip = (request.headers.get('x-forwarded-for') || request.headers.get('x-real-ip') || 'unknown').split(',')[0].trim();
-  return 'ip:' + ip;
+  const xff = (request.headers.get('x-forwarded-for') || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (xff.length === 0) {
+    const real = (request.headers.get('x-real-ip') || 'unknown').trim();
+    return 'ip:' + (real || 'unknown');   /* no chain → edge-set x-real-ip (caller-set values are stripped live) */
+  }
+  if (xff.length === 1) return 'ip:' + xff[0];   /* single value = appended by the platform = true client */
+  for (let i = xff.length - 1; i >= 0; i--) {
+    if (i > 0 && isTrustedEdgeIp(xff[i])) continue;        /* platform hop — skip it */
+    if (isTrustedEdgeIp(xff[i])) break;                    /* entry 0 is itself an edge IP → junk */
+    return 'ip:' + xff[i];                                 /* first non-platform hop from the right */
+  }
+  return 'ip:unknown';   /* platform-only chain → SHARED bucket (never spoofable, never free) */
 }
 async function rateIdentity(request: Request, cmd: string): Promise<string> {
   if (AUTH_SCOPE_CMDS.has(cmd)) return clientIpIdentity(request);
@@ -219,10 +328,11 @@ async function rateLimit(request: Request): Promise<boolean> {
   const b = rateBuckets.get(key);
   if (!b || b.resetAt <= now) {
     rateBuckets.set(key, { n: 1, resetAt: now + cfg.windowMs });
-    return false;
+    return await globalLimit(identity, scope, cfg.limit, cfg.windowMs);
   }
   b.n += 1;
-  return b.n > cfg.limit;
+  if (b.n > cfg.limit) return true;
+  return await globalLimit(identity, scope, cfg.limit, cfg.windowMs);
 }
 
 /* ────────────────────────── entrypoint ────────────────────────── */

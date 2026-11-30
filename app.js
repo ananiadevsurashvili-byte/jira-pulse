@@ -2,8 +2,11 @@
 'use strict';
 
 /* set when served from /admin/ — this is the admin panel, so the admin UI is always on
-   and the brand links back to the public app's boards page */
-const ADMIN_PANEL = typeof window.ADMIN_PANEL !== 'undefined' && window.ADMIN_PANEL === true;
+   and the brand links back to the public app's boards page.
+   CSP hardening (30 Nov follow-up): derived from the URL PATH so the pages
+   need NO inline bootstrap script and nginx can drop 'unsafe-inline'
+   from script-src. */
+const ADMIN_PANEL = /(?:^|\/)admin\//.test(location.pathname);
 
 /* ── helpers ─────────────────────────────────────────────────────── */
 const $ = (s) => document.querySelector(s);

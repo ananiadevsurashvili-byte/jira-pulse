@@ -46,7 +46,7 @@ const combinedParts = [
   '  deliverEmailCode, isAdminEmail, orgEmailOk, ADMIN_EMAILS,\n' +
   '  anonIssueAllowed, sha256Hex, rateLimit, rateBuckets,\n' +
   '  CREDS_KEY, PUB_KEY, DESK_PROJECTS, DESK_EXTRA_KEY, ORG_EMAIL_DOMAIN,\n' +
-  '  SESSIONS_KEY, EMAIL_CODES_KEY, ENFORCE_KEY, handleLgPing,\n' +
+  '  SESSIONS_KEY, EMAIL_CODES_KEY, ENFORCE_KEY, handleLgPing, RL_GLOBAL_KEY,\n' +
   '} as never;\n',
 ];
 
@@ -59,8 +59,9 @@ combinedParts[combinedParts.length - 1] =
   '  sessionsEnforced, enforceState, resetEnforceCache, setEnforceFlag, startEmailCode, verifyEmailCode,\n' +
   '  deliverEmailCode, isAdminEmail, orgEmailOk, ADMIN_EMAILS, peekSession,\n' +
   '  anonIssueAllowed, commentIsPublic, sha256Hex, rateLimit, rateBuckets, _pubProjectsCache,\n' +
+  '  clientIpIdentity,\n' +
   '  CREDS_KEY, PUB_KEY, DESK_PROJECTS, DESK_EXTRA_KEY, ORG_EMAIL_DOMAIN,\n' +
-  '  SESSIONS_KEY, EMAIL_CODES_KEY, ENFORCE_KEY, handleLgPing,\n' +
+  '  SESSIONS_KEY, EMAIL_CODES_KEY, ENFORCE_KEY, handleLgPing, RL_GLOBAL_KEY,\n' +
   '};\n';
 
 const OUT = join(HERE, '_combined.ts');

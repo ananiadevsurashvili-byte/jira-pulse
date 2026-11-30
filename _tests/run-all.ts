@@ -898,6 +898,165 @@ async function test30NovRound2() {
   (globalThis as any).__jpEmailTimeoutMs = undefined;
 }
 
+/* ── 9. 30 Nov follow-up ROUND 3 (reviewer checklist) ────────────────── */
+async function test30NovRound3() {
+  console.log('\n[9] 30 Nov round 3 — trusted-IP identity, CSP strictness, no inline scripts');
+
+  /* ── MEDIUM: trusted forwarded-IP handling ──
+     The RIGHTMOST XFF entry is the one the nearest trusted proxy appended;
+     client-supplied values sit LEFTMOST and must never become identities. */
+  console.log('  · MEDIUM — client-supplied forwarding headers cannot mint fresh rate-limit identities');
+  const ip = (xff: string | null, real: string | null) =>
+    R.clientIpIdentity(new Request(RELAY + '?cmd=lgPing', {
+      headers: Object.assign(
+        {},
+        xff === null ? {} : { 'x-forwarded-for': xff },
+        real === null ? {} : { 'x-real-ip': real },
+      ),
+    }));
+  assert.equal(ip('1.2.3.4, 10.24.0.9', null), 'ip:10.24.0.9',
+    'the RIGHTMOST non-platform hop (proxy-appended) must be the identity, not the client-supplied leftmost');
+  assert.equal(ip('1.2.3.4, 10.24.0.9', '6.6.6.6'), 'ip:10.24.0.9',
+    'when an XFF chain exists, x-real-ip must not override it');
+  assert.equal(ip(null, '10.24.0.9'), 'ip:10.24.0.9', 'x-real-ip (edge-set) is the fallback');
+  assert.equal(ip('9.9.9.9', null), 'ip:9.9.9.9', 'a single-entry chain is used as-is');
+  assert.equal(ip(null, null), 'ip:unknown', 'no forwarding headers fall back to unknown');
+  assert.equal(ip('1.2.3.4, 5.6.7.8, 10.24.0.9', null), 'ip:10.24.0.9', 'multi-hop chains use the last client hop');
+  assert.equal(ip('1.2.3.4, 203.0.113.77, 5.187.9.189, 5.187.9.189, 104.22.177.10', null), 'ip:5.187.9.189',
+    'LIVE SHAPE: the Cloudflare edge hop (104.22.x) is skipped — the true client IP wins');
+  assert.equal(ip('104.22.1.1, 5.187.9.189, 172.64.0.9', null), 'ip:5.187.9.189',
+    'edge-range junk in the middle cannot displace the true client hop');
+  assert.equal(ip('104.22.1.1, 104.22.177.10', null), 'ip:unknown',
+    'an ALL-platform chain degrades to the SHARED unknown bucket (throttled together, never unlimited)');
+  assert.equal(ip('5.187.9.189, 2606:4700::abcd', null), 'ip:5.187.9.189',
+    'IPv6 Cloudflare edge hops are skipped too');
+
+  /* same rightmost hop + different spoofed leftmost = ONE bucket, not many */
+  resetState();
+  const r1 = await R.rateLimit(new Request(RELAY + '?cmd=lgPing', { headers: { 'x-forwarded-for': '1.2.3.4, 10.24.0.7' } }));
+  const r2 = await R.rateLimit(new Request(RELAY + '?cmd=lgPing', { headers: { 'x-forwarded-for': '5.6.7.8, 10.24.0.7' } }));
+  assert.equal(r1, false, 'first request inside the budget passes');
+  assert.equal(r2, false, 'second request inside the budget passes');
+  const keys = [...R.rateBuckets.keys()];
+  assert.equal(keys.length, 1, 'both spoofed-leftmost requests must land in ONE shared bucket, got keys: ' + JSON.stringify(keys));
+  const bucket = R.rateBuckets.get(keys[0]) as { n: number };
+  assert.equal(bucket.n, 2, 'the shared bucket must count both requests');
+
+  /* ── LOW: CSP strictness — no 'unsafe-inline' in script-src ── */
+  console.log('  · LOW — nginx CSP must not allow inline script execution');
+  const nginx = readFileSync(join(ROOT, 'docker', 'nginx.conf'), 'utf8');
+  const csp = (nginx.match(/Content-Security-Policy "([^"]+)"/) || [])[1] || '';
+  assert.ok(csp, 'nginx must still carry a CSP');
+  assert.ok(!/script-src[^;]*'unsafe-inline'/.test(csp), "script-src must NOT contain 'unsafe-inline' any more");
+  assert.ok(/script-src/.test(csp), 'script-src must still be pinned');
+  assert.ok(/frame-ancestors 'none'/.test(csp), 'frame-ancestors protection must stay');
+  assert.ok(/object-src 'none'/.test(csp), 'object-src protection must stay');
+  assert.ok(/base-uri 'self'/.test(csp), 'base-uri protection must stay');
+  assert.ok(/frame-src https:\/\/accounts\.google\.com/.test(csp), 'Google sign-in frame host must stay allowed');
+  assert.ok(/X-Frame-Options\s+DENY/.test(nginx), 'X-Frame-Options must stay');
+
+  /* every served page must be free of inline <script> blocks */
+  console.log('  · LOW — zero inline <script> blocks across all served pages');
+  const pages = ['index.html', join('admin', 'index.html'), join('csp', 'index.html'), join('csp', 'admin', 'index.html'),
+    join('logistics', 'index.html'), join('logistics', 'admin', 'index.html'),
+    join('fines', 'index.html'), join('fines', 'admin', 'index.html')];
+  for (const p of pages) {
+    const html = readFileSync(join(ROOT, p), 'utf8');
+    const inline = html.match(/<script(?![^>]*\bsrc=)[^>]*>/g) || [];
+    assert.equal(inline.length, 0, p + ' must contain no inline <script> blocks, found: ' + JSON.stringify(inline));
+    assert.ok(!/\son[a-z]+="/.test(html), p + ' must contain no inline event handlers');
+  }
+
+  /* the admin flag must be derived from the URL path (no bootstrap global) */
+  console.log('  · LOW — admin flag derived from the URL path, no inline bootstrap');
+  const appJs = readFileSync(join(ROOT, 'app.js'), 'utf8');
+  assert.ok(!/window\.ADMIN_PANEL/.test(appJs), 'app.js must no longer read a window.ADMIN_PANEL bootstrap global');
+  const adminLine = (appJs.match(/const ADMIN_PANEL = ([^\n]+);/) || [])[1] || '';
+  assert.ok(/location\.pathname/.test(adminLine) && /admin/.test(adminLine),
+    'app.js must derive ADMIN_PANEL from the URL path, got: ' + JSON.stringify(adminLine));
+
+  /* ── MEDIUM: centralized (Tier 2) budget for abuse-critical scopes ──
+     Live probing proved per-isolate memory alone cannot bound a global
+     budget, so sign-in/email/write scopes are ALSO bounded account-wide. */
+  console.log('  · MEDIUM — Tier 2: the centralized budget trips even across fresh instances');
+  resetState();
+  const gReq = () => R.rateLimit(new Request(RELAY + '?cmd=auth:email-start', {
+    headers: { 'x-forwarded-for': '10.5.5.5' },
+  }));
+  for (let i = 1; i <= 6; i++) {
+    R.rateBuckets.clear();                     /* simulate a FRESH instance every call */
+    assert.equal(await gReq(), false, 'Tier-2 call ' + i + '/6 must pass');
+  }
+  R.rateBuckets.clear();
+  assert.equal(await gReq(), true, 'the 7th call must trip the CENTRALIZED budget even on a fresh instance');
+
+  const gOther = await R.rateLimit(new Request(RELAY + '?cmd=auth:email-start', {
+    headers: { 'x-forwarded-for': '10.5.5.6' },
+  }));
+  assert.equal(gOther, false, 'a different source IP gets its own centralized budget');
+
+  /* storage outage → Tier 2 fails OPEN (availability), Tier 1 still applies */
+  console.log('  · MEDIUM — Tier 2 fails OPEN on storage outage; Tier 1 still counts');
+  blobMock.failKeys.add(R.RL_GLOBAL_KEY);
+  R.rateBuckets.clear();
+  assert.equal(await gReq(), false, 'with the RL blob unreadable, Tier 2 must not block requests');
+  const junk = (n: number) => R.rateLimit(new Request(RELAY + '?cmd=lgPing', {
+    headers: { 'x-jp-session': 'junk-' + n },
+  }));
+  assert.equal(await junk(1), false, 'non-global scopes keep working without the RL blob');
+  blobMock.failKeys.delete(R.RL_GLOBAL_KEY);
+
+  /* ── deploy safety: every cross-module reference is imported ──
+     The harness concatenates the four relay modules into ONE scope, which
+     MASKS missing imports. Val Town ships them as separate files, so a
+     reference to another module's export without an import only explodes
+     at runtime (as sessionsEnforced did at line 795 the moment live
+     enforcement was switched ON). */
+  console.log('  · deploy safety — cross-module references are imported in every shipped module');
+  /* 1) drop comments, 2) drop string/template literals — then only real
+     identifiers remain (a naive scan trips on resp.json(), 'application/json'
+     and mentions inside comments). */
+  const stripComments = (s: string) => s
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1 ');
+  const stripStrings = (s: string) => s
+    .replace(/'[^'\n]*'/g, "''")
+    .replace(/"[^"\n]*"/g, '""')
+    .replace(/`[\s\S]*?`/g, '``');
+  const exportedNames = (rawSrc: string) => {
+    const src = stripStrings(stripComments(rawSrc));
+    const names = new Set<string>();
+    for (const m of src.matchAll(/^export\s+(?:async\s+)?(?:function|const|let|class)\s+([A-Za-z_$][\w$]*)/gm)) names.add(m[1]);
+    return names;
+  };
+  const pairs: Array<[string, string]> = [
+    ['relay-source.ts', 'shared.ts'], ['relay-source.ts', 'auth.ts'], ['relay-source.ts', 'desk.ts'],
+    ['auth.ts', 'shared.ts'], ['desk.ts', 'shared.ts'],
+  ];
+  for (const [file, dep] of pairs) {
+    const rawSrc = readFileSync(join(ROOT, 'cors-relay', file), 'utf8');
+    const src = stripStrings(stripComments(rawSrc));
+    const depSrc = readFileSync(join(ROOT, 'cors-relay', dep), 'utf8');
+    const importBlock = (rawSrc.match(new RegExp('import\\s*\\{[^}]*\\}\\s*from\\s*["\']\\./' + dep.replace('.', '\\.') + '["\']')) || [''])[0];
+    const local = new Set<string>();
+    for (const m of src.matchAll(/^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/gm)) local.add(m[1]);
+    for (const m of src.matchAll(/^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)/gm)) local.add(m[1]);
+    for (const m of src.matchAll(/^import\s*\{([^}]*)\}\s*from/gm)) {
+      for (const n of m[1].split(',')) {
+        const t = (n.trim().split(/\s+as\s+/).pop() || '').trim();
+        if (t) local.add(t);
+      }
+    }
+    for (const name of exportedNames(depSrc)) {
+      /* strip member accesses (resp.json(), obj.call) — only BARE identifiers count */
+      const bare = src.replace(new RegExp('\\.\\s*' + name + '\\b', 'g'), '');
+      if (!new RegExp('\\b' + name + '\\b').test(bare)) continue;   /* not referenced here */
+      if (local.has(name)) continue;                               /* imported (or locally shadowed) */
+      assert.ok(false, file + ' references ' + dep + ' export "' + name + '" WITHOUT importing it — the mocked single-scope suite masks this; Val Town would return 500 on that path');
+    }
+  }
+}
+
 /* ── syntax check every shipped JS bundle (node --check) ─────────────── */
 async function testSyntax() {
   const bundles = [
@@ -920,6 +1079,7 @@ await test('Phase 3 — cache partitioning, fail-closed allowlist, desk denial',
 await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4);
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);
+await test('30 Nov round 3 — trusted-IP identity, CSP strictness, no inline scripts', test30NovRound3);
 await test('node --check on all shipped bundles', testSyntax);
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
 if (failures.length) {
