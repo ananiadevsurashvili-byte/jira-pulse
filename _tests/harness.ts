@@ -56,9 +56,9 @@ combinedParts[combinedParts.length - 1] =
   '  handler,\n' +
   '  publishedProjects, storedCredsForHost, anonIssueGet, anonAttachmentGet,\n' +
   '  verifyGoogleIdToken, mintSession, authSession, dropSession, anonSessionGate,\n' +
-  '  sessionsEnforced, setEnforceFlag, startEmailCode, verifyEmailCode,\n' +
-  '  deliverEmailCode, isAdminEmail, orgEmailOk, ADMIN_EMAILS,\n' +
-  '  anonIssueAllowed, sha256Hex, rateLimit, rateBuckets, _pubProjectsCache,\n' +
+  '  sessionsEnforced, enforceState, resetEnforceCache, setEnforceFlag, startEmailCode, verifyEmailCode,\n' +
+  '  deliverEmailCode, isAdminEmail, orgEmailOk, ADMIN_EMAILS, peekSession,\n' +
+  '  anonIssueAllowed, commentIsPublic, sha256Hex, rateLimit, rateBuckets, _pubProjectsCache,\n' +
   '  CREDS_KEY, PUB_KEY, DESK_PROJECTS, DESK_EXTRA_KEY, ORG_EMAIL_DOMAIN,\n' +
   '  SESSIONS_KEY, EMAIL_CODES_KEY, ENFORCE_KEY, handleLgPing,\n' +
   '};\n';

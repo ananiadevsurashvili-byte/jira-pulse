@@ -77,3 +77,13 @@ export function anonIssueAllowed(fields: any, allowed: Set<string>): string | nu
   if (labels.includes(String(DESK_EXCLUDE_LABEL || 'Internal').toLowerCase())) return 'issue not published';
   return null;
 }
+
+/* One comment-visibility policy for every response backed by the stored
+   integration account (30 Nov review H2): a comment may reach anonymous or
+   limited consumers only when it is FULLY public — no Jira visibility
+   restriction (group/role) and no JSM internal flag. desk lists, issue
+   detail redaction and deskAttach media mapping all decide through this
+   helper so the three paths can never drift apart again. */
+export function commentIsPublic(c: any): boolean {
+  return !(c?.visibility != null || c?.internal === true || c?.jsdPublic === false);
+}

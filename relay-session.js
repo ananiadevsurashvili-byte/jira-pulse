@@ -134,13 +134,23 @@
     } catch (_) { return null; }   /* relay hiccup: keep the session, fail open for UI only */
   }
 
-  /* Destroy the session relay-side + locally */
+  /* Destroy the session relay-side FIRST, then clear local state (M1, 30 Nov
+     review): the old code cleared sessionStorage before building the
+     request, so the revocation call went out with NO token — the server
+     session survived sign-out. The captured token is sent explicitly (and
+     never logged); local cleanup happens after the attempt, success or not. */
   async function signOut(relayUrl) {
     var s = get();
-    clear();
-    if (s && relayUrl) {
-      try { await request(relayUrl, 'auth:signout', { method: 'POST' }); } catch (_) { /* best-effort */ }
+    var token = (s && s.token) || '';
+    if (token && relayUrl) {
+      try {
+        await request(relayUrl, 'auth:signout', {
+          method: 'POST',
+          extraHeaders: { 'x-jp-session': token },
+        });
+      } catch (_) { /* best-effort: local sign-out still applies */ }
     }
+    clear();
   }
 
   window.JPSession = {

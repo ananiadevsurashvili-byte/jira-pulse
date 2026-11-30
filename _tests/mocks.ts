@@ -7,13 +7,19 @@ import { generateKeyPairSync, createSign } from 'node:crypto';
 /* ── blob mock (Val Town std/blob) ───────────────────────────────────── */
 export function makeBlobMock() {
   const store = new Map<string, unknown>();
+  /* keys listed here make getJSON throw — used to simulate a storage
+     outage (H1: the enforcement-policy read must fail CLOSED) */
+  const failKeys = new Set<string>();
   return {
     store,
+    failKeys,
     async getJSON(key: string): Promise<unknown> {
+      if (failKeys.has(key)) throw new Error('simulated blob outage for ' + key);
       if (!store.has(key)) return undefined;
       return JSON.parse(JSON.stringify(store.get(key)));
     },
     async setJSON(key: string, value: unknown): Promise<void> {
+      if (failKeys.has(key)) throw new Error('simulated blob outage for ' + key);
       store.set(key, JSON.parse(JSON.stringify(value)));
     },
     async delete(key: string): Promise<void> {
@@ -33,6 +39,9 @@ export type UpstreamMock = {
   clearCalls: () => void;
   routes: Map<string, (u: URL, call: UpstreamCall) => { status: number; json?: unknown }>;
   formSubmits: { email: string; payload: any; origin: string | null; referer: string | null }[];
+  /* emails whose FormSubmit delivery NEVER resolves (M3: the background
+     mailer must reach a recorded bounded failure) */
+  formSubmitHang: Set<string>;
   fetch: (input: any, init?: any) => Promise<Response>;
 };
 
@@ -40,6 +49,7 @@ export function makeUpstreamMock(): UpstreamMock {
   const calls: UpstreamCall[] = [];
   const formSubmits: { email: string; payload: any; origin: string | null; referer: string | null }[] = [];
   const routes = new Map<string, (u: URL, call: UpstreamCall) => { status: number; json?: unknown }>();
+  const formSubmitHang = new Set<string>();
 
   async function fetch(input: any, init?: any): Promise<Response> {
     const url = typeof input === 'string' ? input : String(input.url ?? input);
@@ -63,6 +73,10 @@ export function makeUpstreamMock(): UpstreamMock {
       const referer = headers.get('referer');
       const accepted = !!(origin && referer);
       formSubmits.push({ email, payload, origin, referer });
+      if (formSubmitHang.has(email)) {
+        /* never resolves — like a mail service that accepts nothing back */
+        return new Promise<Response>(() => {});
+      }
       return jsonRes(200, accepted
         ? { success: 'true', message: 'The form was submitted successfully.' }
         : { success: 'false', message: 'Make sure you open this page through a web server, FormSubmit will not work in pages browsed as HTML files.' });
@@ -84,6 +98,7 @@ export function makeUpstreamMock(): UpstreamMock {
     clearCalls: () => { calls.length = 0; },
     routes,
     formSubmits,
+    formSubmitHang,
     fetch,
   };
 }

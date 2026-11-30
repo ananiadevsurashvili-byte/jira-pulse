@@ -39,12 +39,12 @@
 import { blob } from "https://esm.town/v/std/blob";
 import {
   CORS_HEADERS, CREDS_KEY, DESK_EXTRA_KEY, DESK_PROJECTS, ORG_EMAIL_DOMAIN, json,
-  anonIssueAllowed, sha256Hex,
+  anonIssueAllowed, commentIsPublic, sha256Hex,
 } from "./shared.ts";
 import { deskProjects, handleDeskAttachCmd, handleDeskCmd, handleDeskSlaCmd, resetDeskProjectsCache } from "./desk.ts";
 import {
   anonSessionGate, authSession, dropSession, isAdminEmail, mintSession,
-  orgEmailOk, sessionPublic, setEnforceFlag, startEmailCode, verifyEmailCode,
+  orgEmailOk, peekSession, sessionPublic, setEnforceFlag, startEmailCode, verifyEmailCode,
   verifyGoogleIdToken,
 } from "./auth.ts";
 
@@ -166,6 +166,30 @@ const rateBuckets = new Map<string, { n: number; resetAt: number }>();
    back to the client IP only for session-less callers. The old raw
    X-Forwarded-For key alone let anyone spoof arbitrary source IPs (and
    poison other clients' buckets) by sending a made-up header. */
+/* Rate-limit identity (M2, 30 Nov review): ONLY a session token that
+   actually validates against the session store may key a bucket. The old
+   logic hashed ANY x-jp-session header, so rotating junk token strings
+   created fresh buckets and shed the intended request budget. Junk or
+   absent tokens fall back to the trusted source IP. Authentication
+   endpoints (and auth:enforce) are keyed by IP only — they are pre-session
+   by definition, so their abuse budgets cannot be moved by caller-chosen
+   strings at all. */
+const AUTH_SCOPE_CMDS = new Set([
+  'auth:google', 'auth:email-start', 'auth:email-verify',
+  'auth:whoami', 'auth:signout', 'auth:enforce',
+]);
+function clientIpIdentity(request: Request): string {
+  const ip = (request.headers.get('x-forwarded-for') || request.headers.get('x-real-ip') || 'unknown').split(',')[0].trim();
+  return 'ip:' + ip;
+}
+async function rateIdentity(request: Request, cmd: string): Promise<string> {
+  if (AUTH_SCOPE_CMDS.has(cmd)) return clientIpIdentity(request);
+  const tok = (request.headers.get('x-jp-session') || '').trim();
+  if (tok && (await peekSession(request))) {
+    return 's:' + (await sha256Hex(tok)).slice(0, 24);
+  }
+  return clientIpIdentity(request);
+}
 async function rateLimit(request: Request): Promise<boolean> {
   const u = new URL(request.url);
   const cmd = u.searchParams.get('cmd') || '';
@@ -185,10 +209,7 @@ async function rateLimit(request: Request): Promise<boolean> {
     : 'proxy';
   const cfg = RATE_LIMITS[scope];
   if (!cfg) return false;
-  const sess = (request.headers.get('x-jp-session') || '').trim();
-  const identity = sess
-    ? 's:' + (await sha256Hex(sess)).slice(0, 24)
-    : 'ip:' + (request.headers.get('x-forwarded-for') || request.headers.get('x-real-ip') || 'unknown').split(',')[0].trim();
+  const identity = await rateIdentity(request, cmd);
   const now = Date.now();
   if (rateBuckets.size > 10_000) {
     for (const [k, b] of rateBuckets) if (b.resetAt <= now) rateBuckets.delete(k);
@@ -338,7 +359,8 @@ async function route(request: Request): Promise<Response> {
          POST ?cmd=auth:email-verify  {email, code}        → session on success
          GET  ?cmd=auth:whoami        x-jp-session header  → { email, admin, ... }
          POST ?cmd=auth:signout       x-jp-session header  → destroys the session
-         POST ?cmd=auth:enforce       {on} (admin token)   → legacy-compat switch:
+         POST ?cmd=auth:enforce       {on} (admin session or admin token)
+             → legacy-compat switch:
              ON = anonymous stored-cred data reads require a valid session;
              OFF (default) = legacy clients keep working (GitHub Pages). */
       if (cmd === 'auth:google') {
@@ -388,7 +410,14 @@ async function route(request: Request): Promise<Response> {
         return json({ ok: true });
       }
       if (cmd === 'auth:enforce') {
-        if (!(await adminAuthed(request))) return json({ error: 'admin auth required' }, 401);
+        /* Runbook alignment (30 Nov review): either a VERIFIED ADMIN SESSION
+           (allowlisted admin email, relay-decided) or the shared x-jp-admin
+           secret may flip the enforcement flag. */
+        const sess = await authSession(request);
+        const adminSession = !!sess && sess.admin === true;
+        if (!adminSession && !(await adminAuthed(request))) {
+          return json({ error: 'admin auth required' }, 401);
+        }
         const body = await request.json().catch(() => null);
         const on = body?.on === true;
         await setEnforceFlag(on);
@@ -1035,9 +1064,10 @@ async function anonIssueGet(request: Request, targetUrl: URL, key: string): Prom
   const cs = data?.fields?.comment?.comments;
   if (Array.isArray(cs)) {
     /* redact IN PLACE (empty stub) so array positions — and therefore
-       attachment commentIndex alignment — stay identical for the client */
+       attachment commentIndex alignment — stay identical for the client.
+       H2 (30 Nov review): the decision comes from the one shared policy. */
     data.fields.comment.comments = cs.map((c: any) =>
-      (c?.visibility != null || c?.internal === true || c?.jsdPublic === false)
+      !commentIsPublic(c)
         ? { id: c?.id, redacted: true, author: {}, body: { type: 'doc', version: 1, content: [] } }
         : c);
   }

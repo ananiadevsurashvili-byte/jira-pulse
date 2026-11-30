@@ -1,5 +1,6 @@
 /**
- * JiraPulse relay test suite (18 Nov 2026 security reassessment).
+ * JiraPulse relay test suite (18 Nov 2026 security reassessment
+ * + 30 Nov 2026 follow-up findings).
  * Covers all 6 required verification proofs + negative cases:
  *   1. Phase 1.1 — anonymous issue detail injects `project` into fields (Regression A).
  *   2. Phase 1.2 — shared conn-store: legacy migration + cross-page token (Regression B).
@@ -10,6 +11,10 @@
  *                  restricted-issue denial.
  *   6. Phase 4   — rate limits keyed by session identity, upstream timeouts,
  *                  nginx headers, SRI on external scripts.
+ *   7. 30 Nov    — H1 fail-closed enforcement policy, H2 visibility-restricted
+ *                  comments, M1 browser sign-out revocation, M2 validated
+ *                  rate-limit identity, M3 bounded email delivery,
+ *                  strict email_verified, auth:enforce admin session.
  *
  * Run:  node _tests/run-all.ts
  */
@@ -275,13 +280,19 @@ async function testPhase2() {
     ['wrong audience', { aud: 'https://evil.example/attacker' }, /wrong audience/],
     ['expired', { exp: Math.floor(Date.now() / 1000) - 999 }, /token expired/],
     ['outside org domain', { email: 'attacker@gmail.com', hd: null }, /outside the org domain/],
-    ['unverified email', { email_verified: false }, /email not verified/],
+    ['unverified email (false)', { email_verified: false }, /email not verified/],
+    ['email_verified absent', { email_verified: undefined }, /email not verified/],
+    ['email_verified null', { email_verified: null }, /email not verified/],
+    ['email_verified string', { email_verified: 'true' }, /email not verified/],
     ['wrong issuer', { iss: 'https://evil.example' }, /wrong issuer/],
   ];
   for (const [label, over, re] of rejects) {
     const bad = signGoogleIdToken(googleClaims(over));
     await assert.rejects(() => R.verifyGoogleIdToken(bad), re, 'must reject: ' + label);
   }
+  /* positive control: an in-policy token with boolean true still verifies */
+  assert.equal((await R.verifyGoogleIdToken(signGoogleIdToken(googleClaims({ email: VIEWER_EMAIL })))).email,
+    VIEWER_EMAIL, 'properly signed in-policy token with email_verified=true must verify');
   /* tampered signature — flip a char in the MIDDLE of the signature:
      the last base64 char only encodes padding bits, so flipping it can
      be a no-op (flaky); a mid-signature flip always changes the bytes. */
@@ -486,33 +497,46 @@ async function testPhase3() {
 async function testPhase4() {
   console.log('\n[6] Phase 4 — rate-limit identity, timeouts, headers, SRI');
 
-  /* 6a. rate limits keyed by session identity, not spoofable XFF */
+  /* 6a. rate limits keyed by VALIDATED identity (M2, 30 Nov review):
+     only a session that actually validates may key its own bucket;
+     caller-chosen junk tokens share the trusted IP bucket. */
   R.rateBuckets.clear();
-  const mk = (sess: string | null) => R.handler(new Request(RELAY + '?cmd=lgPing', {
+  const raw1 = await R.mintSession('rl-a@caucasusauto.com', 'email');
+  const raw2 = await R.mintSession('rl-b@caucasusauto.com', 'email');
+  const reqSess = (sess: string) => R.rateLimit(new Request(RELAY + '?cmd=lgPing', {
+    method: 'POST', headers: { 'x-jp-session': sess, 'x-forwarded-for': '1.2.3.4' },
+  }));
+  let trip = false;
+  for (let i = 0; i < 21; i++) trip = await reqSess(raw1);   /* limit 20 → call 21 trips */
+  assert.equal(trip, true, 'the 21st call within the window must trip the limit');
+  assert.equal(await reqSess(raw2), false, 'a DIFFERENT VALID session gets its own bucket');
+
+  /* M2 negative: rotating INVALID session headers must NOT shed the budget —
+     they all fall back to the shared trusted IP bucket. */
+  const reqJunk = (n: number) => R.rateLimit(new Request(RELAY + '?cmd=lgPing', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-forwarded-for': '1.2.3.4',   /* same IP for every caller */
-      ...(sess ? { 'x-jp-session': sess } : {}),
-    },
-    body: JSON.stringify({ email: VIEWER_EMAIL, surface: 'desk' }),
+    headers: { 'x-forwarded-for': '9.9.9.9', 'x-jp-session': 'junk-' + n + '-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
   }));
-  /* rateLimit() runs BEFORE the handler body — call it directly for precision */
+  let junkTrip = false;
+  for (let i = 0; i < 21; i++) junkTrip = await reqJunk(i);
+  assert.equal(junkTrip, true, 'rotating junk session tokens must still exhaust the IP budget');
+  assert.equal(await R.rateLimit(new Request(RELAY + '?cmd=lgPing', {
+    method: 'POST', headers: { 'x-forwarded-for': '9.9.9.8' },
+  })), false, 'a different trusted IP keeps its own bucket');
+
+  /* M2 negative: authentication endpoints are IP-keyed ONLY — rotating
+     session headers cannot create fresh auth-abuse budgets. */
   R.rateBuckets.clear();
-  const reqA = () => R.rateLimit(new Request(RELAY + '?cmd=lgPing', {
-    method: 'POST', headers: { 'x-jp-session': 'A'.repeat(64) + '_aaaa' },
+  const reqAuth = (n: number) => R.rateLimit(new Request(RELAY + '?cmd=auth:email-verify', {
+    method: 'POST',
+    headers: { 'x-forwarded-for': '7.7.7.7', 'x-jp-session': 'rot-' + n + '-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
   }));
-  const reqB = () => R.rateLimit(new Request(RELAY + '?cmd=lgPing', {
-    method: 'POST', headers: { 'x-jp-session': 'B'.repeat(64) + '_bbbb' },
-  }));
-  const reqSpoof = () => R.rateLimit(new Request(RELAY + '?cmd=lgPing', {
-    method: 'POST', headers: { 'x-forwarded-for': '1.2.3.4' },
-  }));
-  let hitLimit = false;
-  for (let i = 0; i < 21; i++) hitLimit = await reqA();   /* limit 20 → call 21 trips */
-  assert.equal(hitLimit, true, 'the 21st call within the window must trip the limit');
-  assert.equal(await reqB(), false, 'a DIFFERENT session gets its own bucket');
-  assert.equal(await reqSpoof(), false, 'a spoofed XFF header must not poison the session bucket');
+  let authTrip = false;
+  for (let i = 0; i < 13; i++) authTrip = await reqAuth(i);   /* limit 12 → call 13 trips */
+  assert.equal(authTrip, true, 'the auth budget must apply even with rotating junk session headers');
+  assert.equal(await R.rateLimit(new Request(RELAY + '?cmd=auth:email-verify', {
+    method: 'POST', headers: { 'x-forwarded-for': '7.7.7.8' },
+  })), false, 'a different trusted IP keeps its own auth budget');
 
   /* 6b. upstream timeouts present on every direct fetch site */
   const rs = readFileSync(join(ROOT, 'cors-relay', 'relay-source.ts'), 'utf8');
@@ -530,7 +554,10 @@ async function testPhase4() {
      formsubmit.co never completes there — it uses a Promise.race guard
      instead, which must stay documented in the source. */
   assert.ok(timeouts >= fetchSites - 1, 'every upstream fetch must carry AbortSignal.timeout (fetches=' + fetchSites + ', timeouts=' + timeouts + ')');
-  assert.ok(/no AbortSignal on this fetch/.test(au), 'the FormSubmit no-signal exception must stay documented in auth.ts');
+  assert.ok(/no AbortSignal \(a signal-carrying fetch/.test(au), 'the FormSubmit no-signal exception must stay documented in auth.ts');
+  /* M3: the background mailer must be bounded — the withTimeout race guard */
+  assert.ok(/withTimeout\(fetch\(/.test(au), 'the FormSubmit fetch must sit inside the withTimeout race guard');
+  assert.ok(/emailDeliveryTimeoutMs\(\)/.test(au), 'the delivery deadline must be applied at call time');
 
   /* 6c. nginx security headers */
   const nginx = readFileSync(join(ROOT, 'docker', 'nginx.conf'), 'utf8');
@@ -558,6 +585,187 @@ async function testPhase4() {
   }
 }
 
+/* ════════════════════ 7. 30 Nov follow-up findings ═══════════════════ */
+async function test30Nov() {
+  console.log('\n[7] 30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook');
+
+  /* ── H1: enforcement policy read failure must FAIL CLOSED ── */
+  console.log('  · H1 — unknown policy = enforced (no legacy fallback)');
+  resetState(); seedStandardWorld();
+  await R.setEnforceFlag(true);
+  blobMock.failKeys.add('jirapulse_enforce_sessions_v1');   /* simulate the storage outage */
+  R.resetEnforceCache();                                    /* force a fresh policy read */
+  const b401 = await handlerUrl('?cmd=board&bid=42&mode=light');
+  assert.equal(b401.status, 401, 'unknown policy: anonymous board read must be denied');
+  const d401 = await handlerUrl('?cmd=deskAttach&key=LOG-1&domain=test.atlassian.net');
+  assert.equal(d401.status, 401, 'unknown policy: anonymous attachment read must be denied');
+  const s401 = await handlerUrl('?cmd=deskSla&key=LOG-1&domain=test.atlassian.net');
+  assert.equal(s401.status, 401, 'unknown policy: anonymous SLA read must be denied');
+  const i401 = await handlerUrl('?url=' + encodeURIComponent(JIRA + '/rest/api/3/issue/ABC-1?fields=summary'));
+  assert.equal(i401.status, 401, 'unknown policy: anonymous issue detail must be denied');
+  const p401 = await handlerUrl('?cmd=lgPing', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: VIEWER_EMAIL, surface: 'desk' }),
+  });
+  assert.equal(p401.status, 401, 'unknown policy: session-less lgPing must be denied');
+  const okTok = await R.mintSession(VIEWER_EMAIL, 'email');
+  const bOk = await handlerUrl('?cmd=board&bid=42&mode=light', { headers: { 'x-jp-session': okTok } });
+  assert.equal(bOk.status, 200, 'unknown policy: a VALID session still passes');
+  blobMock.failKeys.delete('jirapulse_enforce_sessions_v1');
+  await R.setEnforceFlag(false);
+  const legacy = await handlerUrl('?cmd=board&bid=42&mode=light');
+  assert.equal(legacy.status, 200, 'recovered storage + flag OFF: legacy clients keep working');
+
+  /* ── H2: visibility-restricted comments never leave the relay ── */
+  console.log('  · H2 — comment visibility policy (list + detail + cache)');
+  resetState(); seedStandardWorld();
+  upstream.routes.set('test.atlassian.net/rest/api/3/search/jql', () => ({
+    status: 200, json: { issues: [{
+      key: 'LOG-9',
+      fields: {
+        summary: 's', project: { key: 'LOG' }, security: null, labels: [], created: 1, updated: 1,
+        comment: { comments: [
+          { id: 'c1', body: { type: 'doc', version: 1, content: [] }, author: { displayName: 'pub1' }, created: '' },
+          { id: 'c2', body: { type: 'doc', version: 1, content: [] }, author: { displayName: 'grp' }, created: '', visibility: { type: 'group', value: 'support-staff' } },
+          { id: 'c3', body: { type: 'doc', version: 1, content: [] }, author: { displayName: 'int' }, created: '', internal: true },
+          { id: 'c4', body: { type: 'doc', version: 1, content: [] }, author: { displayName: 'jsd' }, created: '', jsdPublic: false },
+          { id: 'c5', body: { type: 'doc', version: 1, content: [] }, author: { displayName: 'role' }, created: '', visibility: { type: 'role', value: 'Administrators' } },
+          { id: 'c6', body: { type: 'doc', version: 1, content: [] }, author: { displayName: 'pub2' }, created: '' },
+        ] },
+      },
+    }], total: 1, isLast: true },
+  }));
+  const deskRes = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
+  assert.equal(deskRes.status, 200);
+  const deskBody = await deskRes.json() as any;
+  const listIssue = (deskBody.issues || []).find((i: any) => i.key === 'LOG-9');
+  assert.ok(listIssue, 'desk list must return the issue');
+  const shipped = (listIssue.fields.comment || []).map((c: any) => c.author);
+  assert.deepEqual(shipped.sort(), ['pub1', 'pub2'],
+    'only PUBLIC comments may ship (group/role-restricted, internal, jsd) — got: ' + JSON.stringify(shipped));
+  /* the CACHED copy (anonymous desk cache) must be public-only too */
+  const deskRes2 = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
+  const deskBody2 = await deskRes2.json() as any;
+  const cachedIssue = (deskBody2.issues || []).find((i: any) => i.key === 'LOG-9');
+  assert.ok(cachedIssue && (cachedIssue.fields.comment || []).length === 2,
+    'the shared cache must hold the already-filtered payload');
+  /* anonymous detail: restricted comments are redacted in place (positions kept) */
+  upstream.routes.set('test.atlassian.net/rest/api/3/issue/ABC-7', () => ({
+    status: 200, json: {
+      key: 'ABC-7',
+      fields: { summary: 's', project: { key: 'ABC' }, security: null, labels: [],
+        comment: { comments: [
+          { id: 'c1', body: { type: 'doc', version: 1, content: [{ type: 'paragraph' }] }, author: { displayName: 'pub' } },
+          { id: 'c2', body: { type: 'doc', version: 1, content: [{ type: 'paragraph' }] }, author: { displayName: 'hid' }, visibility: { type: 'group', value: 'staff' } },
+        ] } },
+    },
+  }));
+  const detRes = await handlerUrl('?url=' + encodeURIComponent(JIRA + '/rest/api/3/issue/ABC-7?fields=comment'));
+  assert.equal(detRes.status, 200);
+  const det = await detRes.json() as any;
+  const cs = det.fields.comment.comments;
+  assert.equal(cs.length, 2, 'comment positions must be preserved for deskAttach alignment');
+  assert.ok(!cs[0].redacted, 'the public comment must be untouched');
+  assert.equal(cs[1].redacted, true, 'the visibility-restricted comment must be redacted');
+  assert.deepEqual(cs[1].body.content, [], 'the redacted stub must carry no content');
+
+  /* ── M1: browser sign-out must revoke the SERVER session first ── */
+  console.log('  · M1 — signOut() revocation through the real browser module');
+  upstream.routes.set('www.googleapis.com/oauth2/v3/certs', () => ({ status: 200, json: googleTestJwks() }));
+  resetState(); seedStandardWorld();
+  const ss = new Map<string, string>();
+  const seenSignoutHeaders: any[] = [];
+  const ctx: any = {};
+  ctx.localStorage = {
+    getItem: (k: string) => (ss.has('ls:' + k) ? ss.get('ls:' + k)! : null),
+    setItem: (k: string, v: string) => ss.set('ls:' + k, String(v)),
+    removeItem: (k: string) => ss.delete('ls:' + k),
+  };
+  ctx.sessionStorage = {
+    getItem: (k: string) => (ss.has(k) ? ss.get(k)! : null),
+    setItem: (k: string, v: string) => ss.set(k, String(v)),
+    removeItem: (k: string) => ss.delete(k),
+  };
+  ctx.fetch = (input: any, init: any) => {
+    /* encodeURIComponent encodes ':' → 'auth%3Asignout'; match loosely */
+    try { if (String(input).includes('signout')) seenSignoutHeaders.push((init?.headers) || null); } catch { /* */ }
+    return R.handler(new Request(input, init));
+  };
+  ctx.setTimeout = setTimeout; ctx.clearTimeout = clearTimeout;
+  ctx.AbortController = AbortController; ctx.Request = Request; ctx.Response = Response;
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(readFileSync(join(ROOT, 'relay-session.js'), 'utf8'), ctx);
+  const JP = ctx.JPSession;
+  await JP.signInGoogle(RELAY, signGoogleIdToken(googleClaims({ email: VIEWER_EMAIL })));
+  assert.equal(JP.signedIn(), true, 'browser sign-in must mint + store a session');
+  const m1Token = JSON.parse(ss.get('jp_session_v1') || '{}').token;
+  assert.ok(m1Token, 'session token stored in sessionStorage');
+  const sanity = await handlerUrl('?cmd=auth:whoami', { headers: { 'x-jp-session': m1Token } });
+  assert.equal(sanity.status, 200, 'sanity: the session validates before sign-out');
+  await JP.signOut(RELAY);
+  assert.equal(JP.signedIn(), false, 'local state must be cleared after sign-out');
+  assert.equal(seenSignoutHeaders.length, 1, 'the sign-out request must have been sent');
+  assert.equal(seenSignoutHeaders[0]?.['x-jp-session'], m1Token,
+    'the sign-out request must carry the PRIOR session token (M1 core)');
+  const replay1 = await handlerUrl('?cmd=auth:whoami', { headers: { 'x-jp-session': m1Token } });
+  assert.equal(replay1.status, 401, 'replaying the signed-out token must fail whoami');
+  await R.setEnforceFlag(true);
+  const replay2 = await handlerUrl('?cmd=board&bid=42&mode=light', { headers: { 'x-jp-session': m1Token } });
+  assert.equal(replay2.status, 401, 'replaying the signed-out token must not unlock protected reads');
+  await R.setEnforceFlag(false);
+
+  /* ── M3: background email delivery is BOUNDED ── */
+  console.log('  · M3 — never-resolving mail service reaches a recorded failure');
+  resetState(); seedStandardWorld();
+  (globalThis as any).__jpEmailTimeoutMs = 250;
+  upstream.formSubmitHang.add('hang@caucasusauto.com');
+  const m3send = await handlerUrl('?cmd=auth:email-start', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'hang@caucasusauto.com' }),
+  });
+  assert.equal(m3send.status, 200, 'send-code must still answer fast (fire-and-forget)');
+  await new Promise((r) => setTimeout(r, 900));   /* deadline 250ms + margin */
+  const codesRec = (blobMock.store.get(R.EMAIL_CODES_KEY) || {}) as Record<string, any>;
+  const m3rec = codesRec['hang@caucasusauto.com'];
+  assert.ok(m3rec, 'the code record must exist');
+  assert.ok(String(m3rec.delivery).startsWith('failed:'),
+    'the delivery must reach a RECORDED failure, got: ' + JSON.stringify(m3rec.delivery));
+  assert.ok(/timed out/.test(String(m3rec.delivery)), 'the failure must be a timeout, got: ' + m3rec.delivery);
+  upstream.formSubmitHang.delete('hang@caucasusauto.com');
+  (globalThis as any).__jpEmailTimeoutMs = undefined;
+
+  /* ── Runbook: auth:enforce accepts an admin SESSION or the shared secret ── */
+  console.log('  · Runbook — auth:enforce via admin session or shared secret');
+  resetState(); seedStandardWorld();
+  await R.setEnforceFlag(false);
+  const admTok = await R.mintSession(ADMIN_EMAIL, 'google');
+  const usrTok = await R.mintSession(VIEWER_EMAIL, 'email');
+  const en1 = await handlerUrl('?cmd=auth:enforce', {
+    method: 'POST', headers: { 'x-jp-session': admTok, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ on: true }),
+  });
+  assert.equal(en1.status, 200, 'a verified ADMIN session may flip the flag');
+  assert.equal(((await en1.json()) as any).enforced, true);
+  const en2 = await handlerUrl('?cmd=auth:enforce', {
+    method: 'POST', headers: { 'x-jp-session': usrTok, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ on: false }),
+  });
+  assert.equal(en2.status, 401, 'a non-admin session must be rejected');
+  blobMock.store.set('jirapulse_publish_admin_v1', 'secret-admin-token-1');
+  const en3 = await handlerUrl('?cmd=auth:enforce', {
+    method: 'POST', headers: { 'x-jp-admin': 'secret-admin-token-1', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ on: false }),
+  });
+  assert.equal(en3.status, 200, 'the shared admin secret still works (documented path)');
+  const en4 = await handlerUrl('?cmd=auth:enforce', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ on: true }),
+  });
+  assert.equal(en4.status, 401, 'no credentials → 401');
+  await R.setEnforceFlag(false);
+}
+
 /* ── syntax check every shipped JS bundle (node --check) ─────────────── */
 async function testSyntax() {
   const bundles = [
@@ -571,13 +779,14 @@ async function testSyntax() {
 }
 
 /* ── runner ──────────────────────────────────────────────────────────── */
-console.log('JiraPulse relay security test suite (18 Nov 2026 reassessment)');
+console.log('JiraPulse relay security test suite (18 Nov reassessment + 30 Nov follow-up)');
 await test('Phase 1.1 — Regression A: anonymous issue detail field injection', testPhase11);
 await test('Phase 1.2 — Regression B: shared conn-store legacy migration', testPhase12);
 await test('Phase 1.3 — publish-admin token kept out of localStorage', testPhase13);
 await test('Phase 2 — backend sessions (Google verify, email codes, gates)', testPhase2);
 await test('Phase 3 — cache partitioning, fail-closed allowlist, desk denial', testPhase3);
 await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4);
+await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
 await test('node --check on all shipped bundles', testSyntax);
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
 if (failures.length) {

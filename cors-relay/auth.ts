@@ -56,24 +56,43 @@ type SessionsMap = Record<string, SessionRec>;   /* key: sha256(token) */
 type EmailCodeRec = { hash: string; exp: number; attempts: number; sentAt: number; delivery?: string };
 type EmailCodesMap = Record<string, EmailCodeRec>;
 
-/* ── enforcement flag (legacy-compat switch) ─────────────────────────── */
-let _enforceCache: { on: boolean; freshUntil: number } = { on: false, freshUntil: 0 };
+/* ── enforcement flag (legacy-compat switch) ───────────────────────────
+   H1 (30 Nov review): the flag has THREE states. A blob read failure
+   yields 'unknown' (cached only briefly) and every consumer must treat
+   unknown as ENFORCED — a storage outage must never hand the legacy
+   anonymous path back to callers. Only an affirmative OFF lets legacy
+   clients through. */
+type EnforceState = 'on' | 'off' | 'unknown';
+let _enforceCache: { state: EnforceState; freshUntil: number } = { state: 'off', freshUntil: 0 };
 
-export async function sessionsEnforced(): Promise<boolean> {
+export async function enforceState(): Promise<EnforceState> {
   const now = Date.now();
-  if (now < _enforceCache.freshUntil) return _enforceCache.on;
-  let on = false;
+  if (now < _enforceCache.freshUntil) return _enforceCache.state;
   try {
     const f = (await blob.getJSON(ENFORCE_KEY)) as any;
-    on = f?.on === true;
-  } catch { on = false; }
-  _enforceCache = { on, freshUntil: now + 60_000 };
-  return on;
+    _enforceCache = { state: f?.on === true ? 'on' : 'off', freshUntil: now + 60_000 };
+  } catch {
+    /* fail CLOSED, and only briefly: recovery is picked up within seconds */
+    _enforceCache = { state: 'unknown', freshUntil: now + 10_000 };
+  }
+  return _enforceCache.state;
+}
+
+export async function sessionsEnforced(): Promise<boolean> {
+  /* 'on' and 'unknown' both enforce (H1, fail closed); only a definite
+     'off' enables the legacy anonymous path. */
+  return (await enforceState()) !== 'off';
 }
 
 export async function setEnforceFlag(on: boolean): Promise<void> {
   await blob.setJSON(ENFORCE_KEY, { on: !!on, ts: Date.now() });
-  _enforceCache = { on: !!on, freshUntil: 0 };
+  _enforceCache = { state: on ? 'on' : 'off', freshUntil: 0 };
+}
+
+/* Force the next policy read to hit the blob (used after out-of-band flag
+   changes, e.g. the test harness simulating a storage failure). */
+export function resetEnforceCache(): void {
+  _enforceCache = { state: 'off', freshUntil: 0 };
 }
 
 /* ── base64url helpers ───────────────────────────────────────────────── */
@@ -156,7 +175,10 @@ export async function verifyGoogleIdToken(credential: string): Promise<GoogleCla
     throw new Error('wrong issuer');
   }
   const email = String(claims.email || '').toLowerCase().trim();
-  if (!email || claims.email_verified === false) throw new Error('email not verified');
+  /* Hardening (30 Nov review): require an affirmative boolean true — a
+     missing, null, or string-valued claim is NOT acceptable even when the
+     signature is valid. */
+  if (claims.email_verified !== true) throw new Error('email not verified');
   if (!orgEmailOk(email)) throw new Error('outside the org domain');
   /* Workspace tokens carry hd; when present it must be the org domain */
   if (claims.hd != null && String(claims.hd).toLowerCase() !== ORG_EMAIL_DOMAIN) {
@@ -221,6 +243,21 @@ export async function authSession(request: Request): Promise<SessionRec | null> 
   return rec;
 }
 
+/* Read-only session lookup for rate-limit keying (30 Nov review M2):
+   validates the token against the session store WITHOUT the sliding-
+   expiry side effects of authSession. Only a session that actually
+   validates may key a rate bucket — caller-supplied junk tokens never do. */
+export async function peekSession(request: Request): Promise<SessionRec | null> {
+  const token = (request.headers.get('x-jp-session') || '').trim();
+  if (!token || token.length > 512 || !/^[A-Za-z0-9_\-]{43,128}$/.test(token)) return null;
+  const hash = await sha256Hex(token);
+  let map: SessionsMap;
+  try { map = ((await blob.getJSON(SESSIONS_KEY)) || {}) as SessionsMap; } catch { return null; }
+  const rec = map[hash];
+  if (!rec || Number(rec.exp) <= Date.now()) return null;
+  return rec;
+}
+
 export async function dropSession(request: Request): Promise<boolean> {
   const token = (request.headers.get('x-jp-session') || '').trim();
   if (!token) return false;
@@ -275,6 +312,25 @@ async function markDelivery(key: string, delivery: string): Promise<void> {
    20 Nov — even aborted fetches were delivered), but its HTTP response can
    take 40s+ from datacenter egress, which would hang the sign-in UX. The
    result is recorded on the code record for diagnostics. */
+/* Bounded delivery (30 Nov review M3): the background mailer must reach a
+   recorded failure even when the mail service NEVER resolves — a pending
+   delivery may not hang forever. Same documented Val Town exception as
+   before: no AbortSignal (a signal-carrying fetch to formsubmit.co never
+   completes on this runtime — verified live 20 Nov), so a timer races the
+   delivery instead. Tests override the deadline via __jpEmailTimeoutMs
+   (read at call time so a test hook set after module load still applies). */
+function emailDeliveryTimeoutMs(): number {
+  return (globalThis as any).__jpEmailTimeoutMs || 45_000;
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error(what + ' timed out after ' + Math.round(ms / 1000) + 's')), ms)),
+  ]);
+}
+
 async function deliverEmailCode(email: string, code: string, subject: string): Promise<void> {
   const body =
     'Hello,\n\n' +
@@ -283,10 +339,7 @@ async function deliverEmailCode(email: string, code: string, subject: string): P
     'It expires in 10 minutes. Enter it on the JiraPulse page you opened.\n\n' +
     'If you did not request this, ignore this email.';
   try {
-    /* NOTE: no AbortSignal on this fetch. Verified on Val Town (20 Nov): a
-       fetch that carries AbortSignal.timeout never completes against
-       formsubmit.co, while the identical request without a signal succeeds. */
-    const resp = await fetch('https://formsubmit.co/ajax/' + encodeURIComponent(email), {
+    const resp = await withTimeout(fetch('https://formsubmit.co/ajax/' + encodeURIComponent(email), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -304,8 +357,8 @@ async function deliverEmailCode(email: string, code: string, subject: string): P
         _template: 'table',
         _captcha: 'false',
       }),
-    });
-    const data = await resp.json().catch(() => ({}));
+    }), emailDeliveryTimeoutMs(), 'email delivery');
+    const data = await withTimeout(resp.json().catch(() => ({})), emailDeliveryTimeoutMs(), 'email delivery read');
     /* FormSubmit returns `success` as a STRING ("true"/"false"), not a
        boolean — accept both spellings or real rejections look like success. */
     const okFlag = !!data && (data.success === true || String(data.success).toLowerCase() === 'true');

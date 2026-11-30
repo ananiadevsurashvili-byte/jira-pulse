@@ -14,6 +14,7 @@ import {
   DESK_FIELDS_BASE,
   DESK_PROJECTS,
   anonIssueAllowed,
+  commentIsPublic,
   json,
 } from "./shared.ts";
 import { anonSessionGate } from "./auth.ts";
@@ -375,7 +376,10 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
          comment even though only the last N are transmitted. */
       const visible = (comments as any[])
         .map((c: any, i: number) => ({ c, i }))
-        .filter(({ c }) => !(c?.internal === true || c?.jsdPublic === false));
+        /* H2 (30 Nov review): the single shared policy — Jira visibility
+           restrictions (group/role) count as restricted too, not just the
+           JSM internal flag. Public-only comments may leave the relay. */
+        .filter(({ c }) => commentIsPublic(c));
       iss.fields.comment = visible.slice(-DESK_COMMENTS_MAX).map(({ c, i }) => ({
         idx: i,
         author: String(c?.author?.displayName || ''),
@@ -614,7 +618,10 @@ export async function handleDeskAttachCmd(u: URL, request: Request): Promise<Res
   const anon = !request.headers.get('authorization');
   const commentList: any[] = Array.isArray(f.comment?.comments) ? f.comment.comments : [];
   commentList.forEach((c: any, ci: number) => {
-    if (anon && (c?.visibility != null || c?.internal === true || c?.jsdPublic === false)) return;
+    /* H2: restricted comments are skipped for INTEGRATION-ACCOUNT-backed
+       (anonymous) reads only — callers with their own Authorization see
+       Jira's own scope and keep full media mapping. */
+    if (anon && !commentIsPublic(c)) return;
     walkAdf(c?.body, ci);
   });
 
