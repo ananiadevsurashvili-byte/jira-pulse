@@ -15,6 +15,11 @@
  *                  comments, M1 browser sign-out revocation, M2 validated
  *                  rate-limit identity, M3 bounded email delivery,
  *                  strict email_verified, auth:enforce admin session.
+ *   8. 30 Nov r2 — legacy mode requires an EXPLICIT {on:false} record
+ *                  (missing/malformed = deny), ONE overall email-delivery
+ *                  deadline shared by headers + body read, deadline-timer
+ *                  cleanup on success, and a late completion never
+ *                  overwrites a newer delivery state (attempt gen token).
  *
  * Run:  node _tests/run-all.ts
  */
@@ -77,6 +82,11 @@ function resetState() {
   (R as any)._pubProjectsCache.set = new Set(R.DESK_PROJECTS);
   (R as any)._pubProjectsCache.freshUntil = 0;
   (R as any)._pubProjectsCache.lastFailAt = 0;
+  /* Round-2 baseline: legacy mode now requires an EXPLICIT {on:false}
+     record, so every standard-world test seeds one (tests that need a
+     MISSING/malformed record delete or overwrite it explicitly). */
+  blobMock.store.set(R.ENFORCE_KEY, { on: false, ts: Date.now() });
+  R.resetEnforceCache();
 }
 async function setEnforced(on: boolean) { await R.setEnforceFlag(on); }
 
@@ -555,9 +565,12 @@ async function testPhase4() {
      instead, which must stay documented in the source. */
   assert.ok(timeouts >= fetchSites - 1, 'every upstream fetch must carry AbortSignal.timeout (fetches=' + fetchSites + ', timeouts=' + timeouts + ')');
   assert.ok(/no AbortSignal \(a signal-carrying fetch/.test(au), 'the FormSubmit no-signal exception must stay documented in auth.ts');
-  /* M3: the background mailer must be bounded — the withTimeout race guard */
-  assert.ok(/withTimeout\(fetch\(/.test(au), 'the FormSubmit fetch must sit inside the withTimeout race guard');
+  /* M3: the background mailer must be bounded — the single overall-deadline
+     race guard (30 Nov follow-up round 2: ONE budget covers headers AND
+     body read; the withTimeout-per-stage pattern was replaced). */
+  assert.ok(/raceDeadline\(fetch\(/.test(au), 'the FormSubmit fetch must sit inside the single overall-deadline race guard');
   assert.ok(/emailDeliveryTimeoutMs\(\)/.test(au), 'the delivery deadline must be applied at call time');
+  assert.ok(/deadlineAt - Date\.now\(\)/.test(au), 'the body read must only receive the REMAINING shared budget');
 
   /* 6c. nginx security headers */
   const nginx = readFileSync(join(ROOT, 'docker', 'nginx.conf'), 'utf8');
@@ -766,6 +779,125 @@ async function test30Nov() {
   await R.setEnforceFlag(false);
 }
 
+/* ── 8. 30 Nov follow-up ROUND 2 (post-923aeda review) ───────────────── */
+async function test30NovRound2() {
+  console.log('\n[8] 30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard');
+
+  /* ── H1 r2: legacy mode requires an EXPLICIT {on:false} record ── */
+  console.log('  · H1 r2 — missing/malformed policy must DENY; only explicit {on:false} keeps legacy');
+  resetState(); seedStandardWorld();
+  blobMock.store.delete(R.ENFORCE_KEY);                     /* simulate a MISSING policy record */
+  R.resetEnforceCache();
+  const missAnon = await handlerUrl('?cmd=board&bid=42&mode=light');
+  assert.equal(missAnon.status, 401, 'a MISSING policy record must deny anonymous reads (fail closed)');
+  const missTok = await R.mintSession(VIEWER_EMAIL, 'email');
+  const missOk = await handlerUrl('?cmd=board&bid=42&mode=light', { headers: { 'x-jp-session': missTok } });
+  assert.equal(missOk.status, 200, 'a missing policy record must still admit VALID sessions');
+
+  const malformed: unknown[] = [{ on: 'false' }, { on: null }, {}, { on: 0 }, { on: 1 }, 'off', 7, null];
+  for (const bad of malformed) {
+    blobMock.store.set(R.ENFORCE_KEY, bad);
+    R.resetEnforceCache();
+    const r = await handlerUrl('?cmd=board&bid=42&mode=light');
+    assert.equal(r.status, 401, 'malformed policy ' + JSON.stringify(bad) + ' must deny anonymous reads');
+  }
+
+  blobMock.store.set(R.ENFORCE_KEY, { on: false, ts: 1 });   /* EXPLICIT off */
+  R.resetEnforceCache();
+  const legacy = await handlerUrl('?cmd=board&bid=42&mode=light');
+  assert.equal(legacy.status, 200, 'an EXPLICIT {on:false} record keeps documented legacy mode working');
+
+  blobMock.store.set(R.ENFORCE_KEY, { on: true, ts: 1 });    /* EXPLICIT on */
+  R.resetEnforceCache();
+  const enforced = await handlerUrl('?cmd=board&bid=42&mode=light');
+  assert.equal(enforced.status, 401, 'an EXPLICIT {on:true} record denies anonymous reads');
+  await R.setEnforceFlag(false);                             /* leave explicit OFF behind */
+
+  /* ── M3 r2a: ONE overall deadline — headers + body share the budget ── */
+  console.log('  · M3 r2a — a slow header stage leaves only the REMAINING budget for the body read');
+  resetState(); seedStandardWorld();
+  (globalThis as any).__jpEmailTimeoutMs = 250;              /* overall budget 250ms */
+  upstream.formSubmitBodyHangAfter.set('slowhdr@caucasusauto.com', 150);
+  const r2a = await handlerUrl('?cmd=auth:email-start', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'slowhdr@caucasusauto.com' }),
+  });
+  assert.equal(r2a.status, 200, 'send-code answers fast (fire-and-forget)');
+  await new Promise((r) => setTimeout(r, 320));              /* new: ~250ms; old two-budget design: ~400ms */
+  const r2aRec = ((blobMock.store.get(R.EMAIL_CODES_KEY) || {}) as Record<string, any>)['slowhdr@caucasusauto.com'];
+  assert.ok(r2aRec, 'the code record must exist');
+  assert.ok(String(r2aRec.delivery).startsWith('failed:') && /email delivery read timed out/.test(String(r2aRec.delivery)),
+    'the body read must fail on the SHARED remaining budget within one overall deadline, got: ' + JSON.stringify(r2aRec.delivery));
+  upstream.formSubmitBodyHangAfter.delete('slowhdr@caucasusauto.com');
+
+  /* ── M3 r2b: successful sends leave NO outstanding deadline timers ── */
+  console.log('  · M3 r2b — deadline timers are cancelled once the delivery settles');
+  const realST = globalThis.setTimeout;
+  const realCT = globalThis.clearTimeout;
+  const pendingTimers = new Set<unknown>();
+  globalThis.setTimeout = ((fn: any, ms?: any, ...a: any[]) => {
+    const t: any = realST((...aa: any[]) => { pendingTimers.delete(t); return fn(...aa); }, ms, ...a);
+    pendingTimers.add(t);
+    return t;
+  }) as any;
+  globalThis.clearTimeout = ((t: any) => { pendingTimers.delete(t); return realCT(t); }) as any;
+  try {
+    const r2b = await handlerUrl('?cmd=auth:email-start', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'timerchk@caucasusauto.com' }),
+    });
+    assert.equal(r2b.status, 200);
+    await waitForFormSubmit(1);
+    await new Promise((r) => setTimeout(r, 150));            /* let the delivery chain + cleanup settle */
+    const r2bRec = ((blobMock.store.get(R.EMAIL_CODES_KEY) || {}) as Record<string, any>)['timerchk@caucasusauto.com'];
+    assert.equal(r2bRec.delivery, 'sent', 'the happy-path delivery must be recorded as sent');
+    assert.equal(pendingTimers.size, 0,
+      'a successful send must leave NO outstanding deadline timers (found ' + pendingTimers.size + ')');
+  } finally {
+    globalThis.setTimeout = realST;
+    globalThis.clearTimeout = realCT;
+  }
+
+  /* ── M3 r2c: a LATE completion must not overwrite a NEWER delivery state ── */
+  console.log('  · M3 r2c — attempt-scoped writes: an old hung delivery cannot overwrite a newer request');
+  (globalThis as any).__jpEmailTimeoutMs = 250;
+  upstream.formSubmitLate.set('late@caucasusauto.com', 1200);   /* attempt 1 resolves SUCCESS at ~1200ms */
+  const r2c = await handlerUrl('?cmd=auth:email-start', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'late@caucasusauto.com' }),
+  });
+  assert.equal(r2c.status, 200);
+  await new Promise((r) => setTimeout(r, 450));                /* attempt 1 hits its 250ms deadline */
+  const codesMap = blobMock.store.get(R.EMAIL_CODES_KEY) as Record<string, any>;
+  const r2cRec1 = codesMap['late@caucasusauto.com'];
+  assert.ok(/failed:.*timed out/.test(String(r2cRec1.delivery)), 'attempt 1 must record its timeout');
+  /* age the record past the 45s send cooldown, then request a NEWER code.
+     Drop the late-entry first: attempt 2 must resolve IMMEDIATELY (its
+     failure recorded long before attempt 1's late completion). */
+  r2cRec1.sentAt = Date.now() - 120_000;
+  upstream.formSubmitLate.delete('late@caucasusauto.com');
+  upstream.formSubmitFail.add('late@caucasusauto.com');        /* attempt 2 fails fast */
+  const r2c2 = await handlerUrl('?cmd=auth:email-start', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'late@caucasusauto.com' }),
+  });
+  assert.equal(r2c2.status, 200, 'a NEW code request must be accepted after the cooldown');
+  await new Promise((r) => setTimeout(r, 150));                /* attempt 2 fails immediately */
+  const r2cRec2 = (blobMock.store.get(R.EMAIL_CODES_KEY) as Record<string, any>)['late@caucasusauto.com'];
+  const gen2 = r2cRec2.gen;
+  assert.ok(gen2 && gen2 !== r2cRec1.gen, 'the newer request must own the record (fresh gen token)');
+  assert.equal(r2cRec2.delivery, 'failed: simulated FormSubmit rejection',
+    'attempt 2 must record its own terminal state');
+  upstream.formSubmitFail.delete('late@caucasusauto.com');
+  await new Promise((r) => setTimeout(r, 900));                /* attempt 1 finally completes successfully (~1200ms) */
+  const r2cFinal = (blobMock.store.get(R.EMAIL_CODES_KEY) as Record<string, any>)['late@caucasusauto.com'];
+  assert.equal(r2cFinal.gen, gen2, 'the record must still belong to the newer request');
+  assert.equal(r2cFinal.delivery, 'failed: simulated FormSubmit rejection',
+    'the OLD attempt\'s late success must NOT overwrite the newer delivery state, got: ' + JSON.stringify(r2cFinal.delivery));
+  upstream.formSubmitLate.delete('late@caucasusauto.com');
+  (globalThis as any).__jpEmailTimeoutMs = undefined;
+}
+
 /* ── syntax check every shipped JS bundle (node --check) ─────────────── */
 async function testSyntax() {
   const bundles = [
@@ -787,6 +919,7 @@ await test('Phase 2 — backend sessions (Google verify, email codes, gates)', t
 await test('Phase 3 — cache partitioning, fail-closed allowlist, desk denial', testPhase3);
 await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4);
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
+await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);
 await test('node --check on all shipped bundles', testSyntax);
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
 if (failures.length) {

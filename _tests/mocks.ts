@@ -42,6 +42,15 @@ export type UpstreamMock = {
   /* emails whose FormSubmit delivery NEVER resolves (M3: the background
      mailer must reach a recorded bounded failure) */
   formSubmitHang: Set<string>;
+  /* emails whose FormSubmit fetch resolves SUCCESS after N ms (late
+     completion: a slow-but-eventually-fine delivery) */
+  formSubmitLate: Map<string, number>;
+  /* emails whose FormSubmit fetch resolves SUCCESS after N ms but whose
+     response BODY never resolves (single overall budget: the body read
+     must only get the time the header stage left unspent) */
+  formSubmitBodyHangAfter: Map<string, number>;
+  /* emails whose FormSubmit responds immediately with success:"false" */
+  formSubmitFail: Set<string>;
   fetch: (input: any, init?: any) => Promise<Response>;
 };
 
@@ -50,6 +59,9 @@ export function makeUpstreamMock(): UpstreamMock {
   const formSubmits: { email: string; payload: any; origin: string | null; referer: string | null }[] = [];
   const routes = new Map<string, (u: URL, call: UpstreamCall) => { status: number; json?: unknown }>();
   const formSubmitHang = new Set<string>();
+  const formSubmitLate = new Map<string, number>();
+  const formSubmitBodyHangAfter = new Map<string, number>();
+  const formSubmitFail = new Set<string>();
 
   async function fetch(input: any, init?: any): Promise<Response> {
     const url = typeof input === 'string' ? input : String(input.url ?? input);
@@ -77,6 +89,21 @@ export function makeUpstreamMock(): UpstreamMock {
         /* never resolves — like a mail service that accepts nothing back */
         return new Promise<Response>(() => {});
       }
+      if (formSubmitBodyHangAfter.has(email)) {
+        /* headers arrive (after a delay) but the body NEVER arrives */
+        await new Promise((r) => setTimeout(r, formSubmitBodyHangAfter.get(email)!));
+        return new Response(
+          new ReadableStream({ start() { /* deliberately never closes */ } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (formSubmitLate.has(email)) {
+        /* slow upstream: headers + body only arrive after N ms */
+        await new Promise((r) => setTimeout(r, formSubmitLate.get(email)!));
+      }
+      if (formSubmitFail.has(email)) {
+        return jsonRes(200, { success: 'false', message: 'simulated FormSubmit rejection' });
+      }
       return jsonRes(200, accepted
         ? { success: 'true', message: 'The form was submitted successfully.' }
         : { success: 'false', message: 'Make sure you open this page through a web server, FormSubmit will not work in pages browsed as HTML files.' });
@@ -99,6 +126,9 @@ export function makeUpstreamMock(): UpstreamMock {
     routes,
     formSubmits,
     formSubmitHang,
+    formSubmitLate,
+    formSubmitBodyHangAfter,
+    formSubmitFail,
     fetch,
   };
 }

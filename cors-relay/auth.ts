@@ -53,7 +53,7 @@ type SessionRec = {
   iat: number; lastSeen: number; exp: number;
 };
 type SessionsMap = Record<string, SessionRec>;   /* key: sha256(token) */
-type EmailCodeRec = { hash: string; exp: number; attempts: number; sentAt: number; delivery?: string };
+type EmailCodeRec = { hash: string; exp: number; attempts: number; sentAt: number; delivery?: string; gen?: string };
 type EmailCodesMap = Record<string, EmailCodeRec>;
 
 /* ── enforcement flag (legacy-compat switch) ───────────────────────────
@@ -70,7 +70,16 @@ export async function enforceState(): Promise<EnforceState> {
   if (now < _enforceCache.freshUntil) return _enforceCache.state;
   try {
     const f = (await blob.getJSON(ENFORCE_KEY)) as any;
-    _enforceCache = { state: f?.on === true ? 'on' : 'off', freshUntil: now + 60_000 };
+    /* H1 (30 Nov follow-up): legacy anonymous mode requires a VALID
+       EXPLICIT OFF record ({on:false}). A missing, malformed, or
+       unreadable policy is 'unknown' and FAILS CLOSED — storage outages
+       and never-configured relays deny protected reads until an operator
+       records the policy. */
+    let state: EnforceState;
+    if (f?.on === true) state = 'on';
+    else if (!!f && typeof f === 'object' && f.on === false) state = 'off';
+    else state = 'unknown';
+    _enforceCache = { state, freshUntil: now + (state === 'unknown' ? 10_000 : 60_000) };
   } catch {
     /* fail CLOSED, and only briefly: recovery is picked up within seconds */
     _enforceCache = { state: 'unknown', freshUntil: now + 10_000 };
@@ -300,10 +309,20 @@ function pruneEmailCodes(map: EmailCodesMap): void {
   }
 }
 
-async function markDelivery(key: string, delivery: string): Promise<void> {
+/* Delivery state is terminal and attempt-scoped (30 Nov follow-up): a write
+   is applied only when (a) the record still belongs to THIS delivery attempt
+   (the gen token — a newer code request replaces the record wholesale) and
+   (b) no terminal state was recorded yet (sticky: first terminal result
+   wins, so a late completion can never overwrite a newer recorded state). */
+async function markDelivery(key: string, delivery: string, gen?: string): Promise<void> {
   try {
     const map = ((await blob.getJSON(EMAIL_CODES_KEY)) || {}) as EmailCodesMap;
-    if (map[key]) { map[key].delivery = delivery; await blob.setJSON(EMAIL_CODES_KEY, map); }
+    const rec = map[key];
+    if (!rec) return;
+    if (gen !== undefined && rec.gen !== gen) return;
+    if (rec.delivery && rec.delivery !== 'pending') return;
+    rec.delivery = delivery;
+    await blob.setJSON(EMAIL_CODES_KEY, map);
   } catch { /* diagnostics only — never fatal */ }
 }
 
@@ -323,15 +342,26 @@ function emailDeliveryTimeoutMs(): number {
   return (globalThis as any).__jpEmailTimeoutMs || 45_000;
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-  return Promise.race([
+/* ONE overall deadline (30 Nov follow-up): the timer covers headers AND
+   body parsing together — two separate races could add up past the budget.
+   The timer is cancelled as soon as the race settles, so a successful send
+   leaves no outstanding deadline timer behind. */
+function raceDeadline<T>(p: Promise<T>, ms: number, what: string): { result: Promise<T> } {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const result = Promise.race([
     p,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error(what + ' timed out after ' + Math.round(ms / 1000) + 's')), ms)),
+    new Promise<T>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(what + ' timed out after ' + Math.round(ms / 1000) + 's')), ms);
+    }),
   ]);
+  result.then(
+    () => { if (timer) { clearTimeout(timer); timer = null; } },
+    () => { if (timer) { clearTimeout(timer); timer = null; } },
+  );
+  return { result };
 }
 
-async function deliverEmailCode(email: string, code: string, subject: string): Promise<void> {
+async function deliverEmailCode(email: string, code: string, subject: string, gen?: string): Promise<void> {
   const body =
     'Hello,\n\n' +
     'Your one-time access code for JiraPulse is:\n\n' +
@@ -339,7 +369,12 @@ async function deliverEmailCode(email: string, code: string, subject: string): P
     'It expires in 10 minutes. Enter it on the JiraPulse page you opened.\n\n' +
     'If you did not request this, ignore this email.';
   try {
-    const resp = await withTimeout(fetch('https://formsubmit.co/ajax/' + encodeURIComponent(email), {
+    /* ONE overall budget (30 Nov follow-up): headers AND body parsing share
+       a single deadline — the second stage only gets the time the first
+       left unspent, so the total can never exceed the configured budget. */
+    const budgetMs = emailDeliveryTimeoutMs();
+    const deadlineAt = Date.now() + budgetMs;
+    const resp = await raceDeadline(fetch('https://formsubmit.co/ajax/' + encodeURIComponent(email), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -357,8 +392,8 @@ async function deliverEmailCode(email: string, code: string, subject: string): P
         _template: 'table',
         _captcha: 'false',
       }),
-    }), emailDeliveryTimeoutMs(), 'email delivery');
-    const data = await withTimeout(resp.json().catch(() => ({})), emailDeliveryTimeoutMs(), 'email delivery read');
+    }), budgetMs, 'email delivery').result;
+    const data = await raceDeadline(resp.json().catch(() => ({})), Math.max(0, deadlineAt - Date.now()), 'email delivery read').result;
     /* FormSubmit returns `success` as a STRING ("true"/"false"), not a
        boolean — accept both spellings or real rejections look like success. */
     const okFlag = !!data && (data.success === true || String(data.success).toLowerCase() === 'true');
@@ -366,9 +401,9 @@ async function deliverEmailCode(email: string, code: string, subject: string): P
       const reason = String((data && (data.message || data.error)) || ('HTTP ' + resp.status));
       throw new Error(reason);
     }
-    await markDelivery(email, 'sent');
+    await markDelivery(email, 'sent', gen);
   } catch (e) {
-    await markDelivery(email, 'failed: ' + String((e as Error)?.message || e));
+    await markDelivery(email, 'failed: ' + String((e as Error)?.message || e), gen);
   }
 }
 
@@ -384,17 +419,22 @@ export async function startEmailCode(email: string, subject: string): Promise<vo
     throw new Error('code already sent — wait a minute and check your inbox');
   }
   const code = randomCode();
+  /* gen identifies THIS delivery attempt: only its own background mailer
+     may write a delivery state onto this record (a hung previous attempt
+     finishing late must not overwrite the newer request's state). */
+  const gen = randomToken().slice(0, 16);
   const rec: EmailCodeRec = {
     hash: await sha256Hex(key + '|' + code),
     exp: now + EMAIL_CODE_TTL_MS,
     attempts: 0,
     sentAt: now,
     delivery: 'pending',
+    gen,
   };
   map[key] = rec;
   pruneEmailCodes(map);
   await blob.setJSON(EMAIL_CODES_KEY, map);
-  void deliverEmailCode(key, code, subject);
+  void deliverEmailCode(key, code, subject, gen);
 }
 
 /* Verify a submitted code against the stored hash. Failures increment the
