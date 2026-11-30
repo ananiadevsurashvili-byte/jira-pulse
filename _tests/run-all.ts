@@ -1006,6 +1006,33 @@ async function test30NovRound3() {
   assert.equal(await junk(1), false, 'non-global scopes keep working without the RL blob');
   blobMock.failKeys.delete(R.RL_GLOBAL_KEY);
 
+  /* ── stage-1 platform email (Val Town std/email): fast primary carrier ──
+     Live 30 Nov: FormSubmit hung/emptied for datacenter sources. std/email
+     is the platform's own transport — success must mark delivery 'sent'
+     WITHOUT invoking the FormSubmit fallback. */
+  console.log('  · MEDIUM — platform email (stage 1) delivers fast; no fallback call');
+  resetState(); seedStandardWorld();
+  upstream.platformEmailOk.add('plat@caucasusauto.com');
+  upstream.formSubmits.length = 0;
+  upstream.platformEmails.length = 0;
+  const platSend = await handlerUrl('?cmd=auth:email-start', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'plat@caucasusauto.com' }),
+  });
+  assert.equal(platSend.status, 200, 'send-code must answer fast');
+  let platRec: any;
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+    platRec = ((blobMock.store.get(R.EMAIL_CODES_KEY) || {}) as Record<string, any>)['plat@caucasusauto.com'];
+    if (platRec?.delivery) break;
+  }
+  assert.equal(platRec?.delivery, 'sent', 'platform delivery must be recorded as sent');
+  assert.equal(upstream.platformEmails.length, 1, 'the platform mailer must have received the code');
+  assert.ok(/\b\d{6}\b/.test(upstream.platformEmails[0].text), 'the platform email must contain the 6-digit code');
+  assert.ok(/JiraPulse/.test(upstream.platformEmails[0].subject), 'the platform email must carry the JiraPulse subject');
+  assert.equal(upstream.formSubmits.length, 0, 'the FormSubmit fallback must NOT be used when the platform stage succeeds');
+  upstream.platformEmailOk.delete('plat@caucasusauto.com');
+
   /* ── deploy safety: every cross-module reference is imported ──
      The harness concatenates the four relay modules into ONE scope, which
      MASKS missing imports. Val Town ships them as separate files, so a

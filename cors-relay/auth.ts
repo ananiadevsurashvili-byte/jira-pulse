@@ -21,6 +21,7 @@
  * session (fail closed).
  */
 import { blob } from "https://esm.town/v/std/blob";
+import { email as sendPlatformEmail } from "https://esm.town/v/std/email";
 import { CORS_HEADERS, ORG_EMAIL_DOMAIN, sha256Hex } from "./shared.ts";
 
 /* Public identifiers (not secrets): already shipped in the page bundles. */
@@ -339,7 +340,7 @@ async function markDelivery(key: string, delivery: string, gen?: string): Promis
    delivery instead. Tests override the deadline via __jpEmailTimeoutMs
    (read at call time so a test hook set after module load still applies). */
 function emailDeliveryTimeoutMs(): number {
-  return (globalThis as any).__jpEmailTimeoutMs || 45_000;
+  return (globalThis as any).__jpEmailTimeoutMs || 90_000;
 }
 
 /* ONE overall deadline (30 Nov follow-up): the timer covers headers AND
@@ -369,15 +370,36 @@ async function deliverEmailCode(email: string, code: string, subject: string, ge
     'It expires in 10 minutes. Enter it on the JiraPulse page you opened.\n\n' +
     'If you did not request this, ignore this email.';
   try {
-    /* ONE overall budget (30 Nov follow-up): headers AND body parsing share
-       a single deadline — the second stage only gets the time the first
+    /* ONE overall budget (30 Nov follow-up): ALL delivery stages share a
+       single deadline — each stage only gets the time the previous ones
        left unspent, so the total can never exceed the configured budget. */
     const budgetMs = emailDeliveryTimeoutMs();
     const deadlineAt = Date.now() + budgetMs;
+
+    /* ── Stage 1 (30 Nov round 3): Val Town PLATFORM email ──
+       FormSubmit degraded badly for datacenter sources (verified live:
+       submissions from Val Town never completed — delivery stuck 'pending'
+       — while the same payload from a residential IP worked; earlier the
+       JSON/table path delivered EMPTY bodies). std/email is the platform's
+       own fast, key-less transport and needs no third-party bot checks. */
+    try {
+      await raceDeadline(sendPlatformEmail({
+        to: email,
+        subject,
+        text: body,
+      }), Math.max(1, deadlineAt - Date.now()), 'platform email').result;
+      await markDelivery(email, 'sent', gen);
+      return;
+    } catch {
+      /* platform email rejected or hung — fall through to the FormSubmit
+         fallback with whatever budget remains */
+    }
+
+    /* ── Stage 2 (fallback): FormSubmit with the REMAINING shared budget ── */
     const resp = await raceDeadline(fetch('https://formsubmit.co/ajax/' + encodeURIComponent(email), {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
         'Accept': 'application/json',
         /* FormSubmit's bot check treats a request with no Origin/Referer as
            "a local HTML file" and rejects/hangs it — present a browser-like
@@ -385,15 +407,18 @@ async function deliverEmailCode(email: string, code: string, subject: string, ge
         'Origin': 'https://ananiadevsurashvili-byte.github.io',
         'Referer': 'https://ananiadevsurashvili-byte.github.io/jira-pulse/',
       },
-      body: JSON.stringify({
-        email,
+      body: new URLSearchParams({
+        /* Classic urlencoded form fields (30 Nov round 3): FormSubmit's
+           JSON/table rendering currently delivers EMPTY bodies (verified
+           live — the code text was stripped), while the classic form
+           encoding delivers the fields verbatim. The email field is in the
+           URL; the fields below carry subject + body. */
         _subject: subject,
         message: body,
-        _template: 'table',
         _captcha: 'false',
-      }),
-    }), budgetMs, 'email delivery').result;
-    const data = await raceDeadline(resp.json().catch(() => ({})), Math.max(0, deadlineAt - Date.now()), 'email delivery read').result;
+      }).toString(),
+    }), Math.max(1, deadlineAt - Date.now()), 'email delivery').result;
+    const data = await raceDeadline(resp.json().catch(() => ({})), Math.max(1, deadlineAt - Date.now()), 'email delivery read').result;
     /* FormSubmit returns `success` as a STRING ("true"/"false"), not a
        boolean — accept both spellings or real rejections look like success. */
     const okFlag = !!data && (data.success === true || String(data.success).toLowerCase() === 'true');

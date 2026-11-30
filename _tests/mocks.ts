@@ -51,6 +51,12 @@ export type UpstreamMock = {
   formSubmitBodyHangAfter: Map<string, number>;
   /* emails whose FormSubmit responds immediately with success:"false" */
   formSubmitFail: Set<string>;
+  /* emails the PLATFORM mailer (std/email, stage 1) delivers — by default
+     the platform mailer THROWS in tests so the FormSubmit fallback path is
+     exercised (that is what production looked like all previous rounds) */
+  platformEmailOk: Set<string>;
+  /* platform mailer deliveries: { to, subject, text } */
+  platformEmails: { to: string; subject: string; text: string }[];
   fetch: (input: any, init?: any) => Promise<Response>;
 };
 
@@ -62,6 +68,16 @@ export function makeUpstreamMock(): UpstreamMock {
   const formSubmitLate = new Map<string, number>();
   const formSubmitBodyHangAfter = new Map<string, number>();
   const formSubmitFail = new Set<string>();
+  const platformEmailOk = new Set<string>();
+  const platformEmails: { to: string; subject: string; text: string }[] = [];
+
+  /* mock for https://esm.town/v/std/email — throws by default so the
+     FormSubmit fallback path is exercised; emails in platformEmailOk are
+     delivered through the fast platform stage (30 Nov round 3 design). */
+  (globalThis as any).__jpPlatformEmail = async (opts: { to: string; subject: string; text: string }) => {
+    if (!platformEmailOk.has(opts.to)) throw new Error('platform email unavailable (test default)');
+    platformEmails.push({ to: String(opts.to), subject: String(opts.subject || ''), text: String(opts.text || '') });
+  };
 
   async function fetch(input: any, init?: any): Promise<Response> {
     const url = typeof input === 'string' ? input : String(input.url ?? input);
@@ -80,7 +96,8 @@ export function makeUpstreamMock(): UpstreamMock {
        HTTP 200 — exactly what formsubmit.co returns for bare calls. */
     if (u.hostname === 'formsubmit.co' && u.pathname.startsWith('/ajax/')) {
       const email = decodeURIComponent(u.pathname.slice('/ajax/'.length));
-      const payload = body ? JSON.parse(body) : {};
+      /* the relay posts either JSON (legacy) or urlencoded form fields — accept both */
+      const payload = body ? (body.startsWith('{') ? JSON.parse(body) : Object.fromEntries(new URLSearchParams(body))) : {};
       const origin = headers.get('origin');
       const referer = headers.get('referer');
       const accepted = !!(origin && referer);
@@ -129,6 +146,8 @@ export function makeUpstreamMock(): UpstreamMock {
     formSubmitLate,
     formSubmitBodyHangAfter,
     formSubmitFail,
+    platformEmailOk,
+    platformEmails,
     fetch,
   };
 }
