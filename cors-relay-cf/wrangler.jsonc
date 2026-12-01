@@ -2,6 +2,10 @@
   "name": "jirapulse-relay",
   "main": "index.ts",
   "compatibility_date": "2026-11-01",
+  "vars": {
+    "SMTP_USER": "notification@caucasusauto.com",
+    "EMAIL_FROM": "notification@caucasusauto.com"
+  },
   "kv_namespaces": [
     { "binding": "JP_KV", "id": "SET_AFTER_NAMESPACE_CREATION" }
   ]

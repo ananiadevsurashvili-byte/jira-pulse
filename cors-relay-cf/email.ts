@@ -1,59 +1,156 @@
 /* ── platform-mail adapter (Cloudflare Workers implementation) ──────────
-   Stage 1 of email-code delivery (auth.ts deliverEmailCode). Same contract
+   Stage 1 of email-code delivery (auth.ts deliverEmailCode): a minimal
+   SMTP submission client over Cloudflare's TCP sockets API, pointed at the
+   org's own mailbox service (smtp.gmail.com:587, STARTTLS). Same contract
    as the Val Town shim and the test mock: sendPlatformEmail({ to, subject,
    text }); a throw engages the FormSubmit Stage-2 fallback.
 
-   Provider selection (first configured wins):
-   - BREVO_API_KEY: transactional email without domain DNS — a single
-     verified sender address (EMAIL_FROM, confirmed once in the Brevo UI)
-     is enough to deliver to any recipient. Free tier 300/day.
-   - RESEND_API_KEY: also supported, but Resend only delivers to arbitrary
-     recipients after domain verification (SPF/DKIM DNS records — an IT
-     action). Useful later as an upgrade path. */
-let cfg: { brevoKey: string; resendKey: string; from: string } = { brevoKey: '', resendKey: '', from: '' };
+   Why raw SMTP: Val Town's sandbox permits HTTP fetch only, so this stage
+   runs exclusively on the Cloudflare Workers deployment (Workers may open
+   outbound TCP). The Gmail app password is a Worker secret (SMTP_PASS) —
+   never committed; SMTP_USER / EMAIL_FROM / SMTP_HOST / SMTP_PORT are
+   non-secret wrangler vars.
+
+   covers test + prod (jirapulse-test.caucasusauto.com and
+   jirapulse.caucasusauto.com): one verified sender mailbox. */
+const SMTP_HOST = 'smtp.gmail.com';
+const SMTP_PORT = 587;
+let cfg: { user: string; pass: string; from: string } = { user: '', pass: '', from: '' };
 
 export function bindEmail(env: any): void {
   cfg = {
-    brevoKey: String(env?.BREVO_API_KEY || ''),
-    resendKey: String(env?.RESEND_API_KEY || ''),
-    from: String(env?.EMAIL_FROM || ''),
+    user: String(env?.SMTP_USER || ''),
+    pass: String(env?.SMTP_PASS || ''),
+    from: String(env?.EMAIL_FROM || env?.SMTP_USER || ''),
   };
+}
+
+/* RFC 2047 subject folding for non-ASCII subjects (plain ASCII passes
+   through untouched — subjects are ASCII today, this is belt + braces). */
+function encodeSubject(s: string): string {
+  if (/^[\x20-\x7e\r\n]*$/.test(s)) return s;
+  return '=?UTF-8?B?' + btoa(String.fromCharCode(...new TextEncoder().encode(s))) + '?=';
+}
+
+/* dot-stuffing per RFC 5321: a line starting with '.' gets one more '.' */
+function dotStuff(body: string): string {
+  return body.split('\r\n').map((l) => (l.startsWith('.') ? '.' + l : l)).join('\r\n');
 }
 
 export async function sendPlatformEmail(opts: { to: string; subject: string; text: string }): Promise<void> {
   const to = String(opts?.to || '').trim();
-  const subject = String(opts?.subject || '');
+  const subject = encodeSubject(String(opts?.subject || ''));
   const text = String(opts?.text || '');
   if (!to || !subject) throw new Error('platform email: to and subject are required');
-  if (!cfg.brevoKey && !cfg.resendKey) throw new Error('platform email not configured (no BREVO_API_KEY / RESEND_API_KEY)');
-  if (!cfg.from) throw new Error('platform email: EMAIL_FROM not configured');
+  if (!cfg.user || !cfg.pass) throw new Error('SMTP not configured (SMTP_USER / SMTP_PASS secrets)');
+  const from = cfg.from || cfg.user;
 
-  if (cfg.brevoKey) {
-    const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'api-key': cfg.brevoKey,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-      },
-      body: JSON.stringify({
-        sender: { email: cfg.from },
-        to: [{ email: to }],
-        subject,
-        textContent: text,
-      }),
-    });
-    if (!resp.ok) throw new Error('platform email (Brevo): HTTP ' + resp.status);
-    return;
+  /* cloudflare:sockets is Worker-only — imported lazily so the Node-based
+     test suite can import this module (the dynamic import never executes
+     there; the harness replaces sendPlatformEmail with a mock). */
+  const { connect } = await import('cloudflare:sockets');
+
+  const socket = connect({ hostname: SMTP_HOST, port: SMTP_PORT }, { secureTransport: 'starttls', allowHalfOpen: false });
+  /* hard socket deadline: SMTP must finish inside 30s or the socket is
+     torn down and the send fails (auth.ts races this stage under the
+     shared 90s email budget; on failure the FormSubmit fallback engages) */
+  const guard = setTimeout(() => { try { socket.close(); } catch { /* noop */ } }, 30_000);
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let reader: any = null;
+
+  const readLine = async (): Promise<string> => {
+    for (;;) {
+      const idx = buf.indexOf('\r\n');
+      if (idx >= 0) { const line = buf.slice(0, idx); buf = buf.slice(idx + 2); return line; }
+      if (!reader) reader = socket.readable.getReader();
+      const { value, done } = await reader.read();
+      if (done) throw new Error('SMTP connection closed unexpectedly');
+      buf += decoder.decode(value, { stream: true });
+    }
+  };
+
+  const readResponse = async (): Promise<number> => {
+    let line = await readLine();
+    let code = parseInt(line.slice(0, 3), 10);
+    while (line.slice(3, 4) === '-') {          /* multi-line reply */
+      line = await readLine();
+      code = parseInt(line.slice(0, 3), 10);
+    }
+    if (!Number.isFinite(code)) throw new Error('SMTP: unparseable reply: ' + line.slice(0, 60));
+    return code;
+  };
+
+  const writer = socket.writable.getWriter();
+  const send = async (cmd: string, expect: number): Promise<number> => {
+    await writer.write(encoder.encode(cmd + '\r\n'));
+    const code = await readResponse();
+    if (code !== expect) throw new Error('SMTP: ' + cmd.split(' ')[0] + ' got ' + code + ' (expected ' + expect + ')');
+    return code;
+  };
+
+  try {
+    const greet = await readResponse();
+    if (greet !== 220) throw new Error('SMTP: bad greeting ' + greet);
+
+    await send('EHLO caucasusauto.com', 250);
+    await send('STARTTLS', 220);
+
+    /* upgrade to TLS: drop the plaintext locks first */
+    writer.releaseLock();
+    if (reader) { reader.releaseLock(); reader = null; }
+    const tls = socket.startTls();
+    /* re-wire the line reader onto the TLS stream */
+    const tlsReader = tls.readable.getReader();
+    let tlsBuf = '';
+    const readLineTls = async (): Promise<string> => {
+      for (;;) {
+        const idx = tlsBuf.indexOf('\r\n');
+        if (idx >= 0) { const line = tlsBuf.slice(0, idx); tlsBuf = tlsBuf.slice(idx + 2); return line; }
+        const { value, done } = await tlsReader.read();
+        if (done) throw new Error('SMTP connection closed unexpectedly (TLS)');
+        tlsBuf += decoder.decode(value, { stream: true });
+      }
+    };
+    const readResponseTls = async (): Promise<number> => {
+      let line = await readLineTls();
+      let code = parseInt(line.slice(0, 3), 10);
+      while (line.slice(3, 4) === '-') { line = await readLineTls(); code = parseInt(line.slice(0, 3), 10); }
+      if (!Number.isFinite(code)) throw new Error('SMTP: unparseable reply: ' + line.slice(0, 60));
+      return code;
+    };
+    const tlsWriter = tls.writable.getWriter();
+    const sendTls = async (cmd: string, expect: number): Promise<number> => {
+      await tlsWriter.write(encoder.encode(cmd + '\r\n'));
+      const code = await readResponseTls();
+      if (code !== expect) throw new Error('SMTP: ' + cmd.split(' ')[0] + ' got ' + code + ' (expected ' + expect + ')');
+      return code;
+    };
+
+    await sendTls('EHLO caucasusauto.com', 250);
+    await sendTls('AUTH LOGIN', 334);
+    await sendTls(btoa(cfg.user), 334);
+    await sendTls(btoa(cfg.pass), 235);
+    await sendTls('MAIL FROM:<' + from + '>', 250);
+    await sendTls('RCPT TO:<' + to + '>', 250);
+    await sendTls('DATA', 354);
+
+    const message = [
+      'From: JiraPulse <' + from + '>',
+      'To: <' + to + '>',
+      'Subject: ' + subject,
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      'Content-Transfer-Encoding: 8bit',
+      '',
+      ...dotStuff(text).split('\r\n'),
+    ].join('\r\n') + '\r\n.';
+    await sendTls(message, 250);
+    await sendTls('QUIT', 221);
+  } finally {
+    clearTimeout(guard);
+    try { socket.close(); } catch { /* already closed */ }
   }
-
-  const resp = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: 'Bearer ' + cfg.resendKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ from: cfg.from, to: [to], subject, text }),
-  });
-  if (!resp.ok) throw new Error('platform email (Resend): HTTP ' + resp.status);
 }

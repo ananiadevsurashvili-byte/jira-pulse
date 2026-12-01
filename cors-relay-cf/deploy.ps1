@@ -15,9 +15,8 @@
 #       npx wrangler kv namespace create JP_KV
 #     ...its id pasted into wrangler.jsonc.
 #   - Secrets set once:
-#       npx wrangler secret put EMAIL_FROM      (verified sender address)
-#       npx wrangler secret put BREVO_API_KEY   (preferred; no domain DNS needed)
-#       npx wrangler secret put RESEND_API_KEY  (optional alternative)
+#       npx wrangler secret put SMTP_PASS       (Gmail app password, from %USERPROFILE%\.jirapulse\smtp-gmail-apppass.txt)
+#     (SMTP_USER / EMAIL_FROM are non-secret vars already in wrangler.jsonc)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $src = Join-Path $here '..\cors-relay'
