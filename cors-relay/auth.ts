@@ -20,8 +20,8 @@
  * switch. Flag ON: every anonymous stored-cred data read requires a valid
  * session (fail closed).
  */
-import { blob } from "https://esm.town/v/std/blob";
-import { email as sendPlatformEmail } from "https://esm.town/v/std/email";
+import { blob } from "./blob.ts";
+import { sendPlatformEmail } from "./email.ts";
 import { CORS_HEADERS, ORG_EMAIL_DOMAIN, sha256Hex } from "./shared.ts";
 
 /* Public identifiers (not secrets): already shipped in the page bundles. */

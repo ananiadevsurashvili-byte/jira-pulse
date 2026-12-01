@@ -25,9 +25,9 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, copyFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 import {
@@ -1058,7 +1058,9 @@ async function test30NovRound3() {
   };
   const pairs: Array<[string, string]> = [
     ['relay-source.ts', 'shared.ts'], ['relay-source.ts', 'auth.ts'], ['relay-source.ts', 'desk.ts'],
-    ['auth.ts', 'shared.ts'], ['desk.ts', 'shared.ts'],
+    ['relay-source.ts', 'blob.ts'],
+    ['auth.ts', 'shared.ts'], ['auth.ts', 'blob.ts'], ['auth.ts', 'email.ts'],
+    ['desk.ts', 'shared.ts'], ['desk.ts', 'blob.ts'],
   ];
   for (const [file, dep] of pairs) {
     const rawSrc = readFileSync(join(ROOT, 'cors-relay', file), 'utf8');
@@ -1084,6 +1086,23 @@ async function test30NovRound3() {
   }
 }
 
+/* ── CF migration: the worker graph parses, links and stays in sync ────
+   The Cloudflare deployment (cors-relay-cf/) reuses the SAME four relay
+   modules; only the two platform adapters are host-specific. This test
+   copies the current sources over (the committed CF copies can never
+   drift from the source of truth), then imports the worker entry under
+   Node's TS stripping — proving the graph parses, links (all imports
+   resolve) and exposes the Workers fetch() entrypoint. */
+async function testCfGraph() {
+  const cfDir = join(ROOT, 'cors-relay-cf');
+  for (const f of ['shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts']) {
+    copyFileSync(join(ROOT, 'cors-relay', f), join(cfDir, f));
+  }
+  const mod: any = await import(pathToFileURL(join(cfDir, 'index.ts')).href);
+  assert.ok(mod.default && typeof mod.default.fetch === 'function',
+    'the worker default export must expose fetch()');
+}
+
 /* ── syntax check every shipped JS bundle (node --check) ─────────────── */
 async function testSyntax() {
   const bundles = [
@@ -1107,6 +1126,7 @@ await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);
 await test('30 Nov round 3 — trusted-IP identity, CSP strictness, no inline scripts', test30NovRound3);
+await test('CF migration — worker graph in sync, parses and links', testCfGraph);
 await test('node --check on all shipped bundles', testSyntax);
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
 if (failures.length) {

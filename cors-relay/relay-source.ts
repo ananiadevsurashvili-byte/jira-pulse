@@ -36,7 +36,7 @@
  * Val page:
  *   https://www.val.town/x/gensweaty/jira-relay/code/
  */
-import { blob } from "https://esm.town/v/std/blob";
+import { blob } from "./blob.ts";
 import {
   CORS_HEADERS, CREDS_KEY, DESK_EXTRA_KEY, DESK_PROJECTS, ORG_EMAIL_DOMAIN, json,
   anonIssueAllowed, commentIsPublic, sha256Hex,

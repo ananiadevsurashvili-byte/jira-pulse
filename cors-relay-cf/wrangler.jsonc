@@ -1,0 +1,8 @@
+{
+  "name": "jirapulse-relay",
+  "main": "index.ts",
+  "compatibility_date": "2026-11-01",
+  "kv_namespaces": [
+    { "binding": "JP_KV", "id": "SET_AFTER_NAMESPACE_CREATION" }
+  ]
+}

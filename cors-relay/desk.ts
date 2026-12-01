@@ -4,7 +4,7 @@
  * 80,000-character per-file limit. Shared blob keys + json() come from
  * ./shared.ts.
  */
-import { blob } from "https://esm.town/v/std/blob";
+import { blob } from "./blob.ts";
 import {
   CREDS_KEY,
   DESK_CACHE_KEY,
