@@ -20,7 +20,7 @@
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $src = Join-Path $here '..\cors-relay'
-foreach ($f in @('shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts')) {
+foreach ($f in @('shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'gmail-rest.ts')) {
   Copy-Item (Join-Path $src $f) (Join-Path $here $f) -Force
   Write-Host ("synced " + $f)
 }

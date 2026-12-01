@@ -1,35 +1,65 @@
 /* ── platform-mail adapter (Cloudflare Workers implementation) ──────────
-   Stage 1 of email-code delivery (auth.ts deliverEmailCode): a minimal
-   SMTP submission client over Cloudflare's TCP sockets API, pointed at the
-   org's own mailbox service (smtp.gmail.com:587, STARTTLS). Same contract
-   as the Val Town shim and the test mock: sendPlatformEmail({ to, subject,
-   text }); a throw engages the FormSubmit Stage-2 fallback.
+   Stage 1 of email-code delivery (auth.ts deliverEmailCode). Priority:
+     1. Gmail REST through the ORG mailbox (when mail:config has stored
+        OAuth credentials) — works everywhere, HTTP-only
+     2. SMTP submission to the org mailbox over Cloudflare's TCP sockets
+        API (smtp.gmail.com:587 STARTTLS AUTH LOGIN; SMTP_PASS secret)
+     3. throw → the FormSubmit Stage-2 fallback in auth.ts engages
+   Same contract as the test mock: sendPlatformEmail({ to, subject, text }).
 
-   Why raw SMTP: Val Town's sandbox permits HTTP fetch only, so this stage
-   runs exclusively on the Cloudflare Workers deployment (Workers may open
-   outbound TCP). The Gmail app password is a Worker secret (SMTP_PASS) —
-   never committed; SMTP_USER / EMAIL_FROM / SMTP_HOST / SMTP_PORT are
-   non-secret wrangler vars.
+   Configuration arrives per-request via bindEmail() from index.ts; the
+   org-mail OAuth config lives in KV under jirapulse_mail_config_v1
+   (written by the admin via ?cmd=mail:config) — secrets never in the repo. */
+import { blob } from "./blob.ts";
+import { sendGmailRest, type GmailRestConfig } from "./gmail-rest.ts";
 
-   covers test + prod (jirapulse-test.caucasusauto.com and
-   jirapulse.caucasusauto.com): one verified sender mailbox. */
 const SMTP_HOST = 'smtp.gmail.com';
 const SMTP_PORT = 587;
-let cfg: { user: string; pass: string; from: string } = { user: '', pass: '', from: '' };
+let smtpCfg: { user: string; pass: string; from: string } = { user: '', pass: '', from: '' };
 
 export function bindEmail(env: any): void {
-  cfg = {
+  smtpCfg = {
     user: String(env?.SMTP_USER || ''),
     pass: String(env?.SMTP_PASS || ''),
     from: String(env?.EMAIL_FROM || env?.SMTP_USER || ''),
   };
 }
 
+/* org-mail OAuth config (same blob key + shape as the Val Town host);
+   exported because relay-source.ts (shared verbatim) imports the helpers
+   for the mail:config / mail:status admin commands */
+const MAIL_CONFIG_KEY = 'jirapulse_mail_config_v1';
+
+export async function readMailConfig(): Promise<Partial<GmailRestConfig> | null> {
+  try {
+    const cfg = (await blob.getJSON(MAIL_CONFIG_KEY)) as Partial<GmailRestConfig> | null;
+    if (!cfg || typeof cfg !== 'object') return null;
+    return cfg;
+  } catch { return null; }
+}
+
+export async function saveMailConfig(patch: Partial<GmailRestConfig>): Promise<Partial<GmailRestConfig>> {
+  const cur = (await readMailConfig()) || {};
+  const next: Partial<GmailRestConfig> = { ...cur };
+  for (const k of ['clientId', 'clientSecret', 'refreshToken', 'from'] as const) {
+    if (patch[k] != null) next[k] = String(patch[k]).trim();
+  }
+  await blob.setJSON(MAIL_CONFIG_KEY, next);
+  return next;
+}
+
+export function mailConfigComplete(cfg: Partial<GmailRestConfig> | null): boolean {
+  return !!(cfg && cfg.clientId && cfg.clientSecret && cfg.refreshToken && cfg.from);
+}
+
 /* RFC 2047 subject folding for non-ASCII subjects (plain ASCII passes
    through untouched — subjects are ASCII today, this is belt + braces). */
 function encodeSubject(s: string): string {
   if (/^[\x20-\x7e\r\n]*$/.test(s)) return s;
-  return '=?UTF-8?B?' + btoa(String.fromCharCode(...new TextEncoder().encode(s))) + '?=';
+  const bytes = new TextEncoder().encode(s);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return '=?UTF-8?B?' + btoa(bin) + '?=';
 }
 
 /* dot-stuffing per RFC 5321: a line starting with '.' gets one more '.' */
@@ -42,8 +72,17 @@ export async function sendPlatformEmail(opts: { to: string; subject: string; tex
   const subject = encodeSubject(String(opts?.subject || ''));
   const text = String(opts?.text || '');
   if (!to || !subject) throw new Error('platform email: to and subject are required');
-  if (!cfg.user || !cfg.pass) throw new Error('SMTP not configured (SMTP_USER / SMTP_PASS secrets)');
-  const from = cfg.from || cfg.user;
+
+  /* Stage 1a: Gmail REST through the org mailbox (if configured) */
+  const cfg = await readMailConfig();
+  if (mailConfigComplete(cfg)) {
+    await sendGmailRest(cfg as GmailRestConfig, { to, subject: opts?.subject || '', text });
+    return;
+  }
+
+  /* Stage 1b: SMTP submission to the org mailbox (validated 2026-12-01) */
+  if (!smtpCfg.user || !smtpCfg.pass) throw new Error('SMTP not configured (SMTP_USER / SMTP_PASS secrets)');
+  const from = smtpCfg.from || smtpCfg.user;
 
   /* cloudflare:sockets is Worker-only — imported lazily so the Node-based
      test suite can import this module (the dynamic import never executes
@@ -131,8 +170,8 @@ export async function sendPlatformEmail(opts: { to: string; subject: string; tex
 
     await sendTls('EHLO caucasusauto.com', 250);
     await sendTls('AUTH LOGIN', 334);
-    await sendTls(btoa(cfg.user), 334);
-    await sendTls(btoa(cfg.pass), 235);
+    await sendTls(btoa(smtpCfg.user), 334);
+    await sendTls(btoa(smtpCfg.pass), 235);
     await sendTls('MAIL FROM:<' + from + '>', 250);
     await sendTls('RCPT TO:<' + to + '>', 250);
     await sendTls('DATA', 354);

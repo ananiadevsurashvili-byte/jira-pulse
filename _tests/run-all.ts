@@ -1058,7 +1058,7 @@ async function test30NovRound3() {
   };
   const pairs: Array<[string, string]> = [
     ['relay-source.ts', 'shared.ts'], ['relay-source.ts', 'auth.ts'], ['relay-source.ts', 'desk.ts'],
-    ['relay-source.ts', 'blob.ts'],
+    ['relay-source.ts', 'blob.ts'], ['relay-source.ts', 'email.ts'],
     ['auth.ts', 'shared.ts'], ['auth.ts', 'blob.ts'], ['auth.ts', 'email.ts'],
     ['desk.ts', 'shared.ts'], ['desk.ts', 'blob.ts'],
   ];
@@ -1086,6 +1086,80 @@ async function test30NovRound3() {
   }
 }
 
+/* ── 10. org-mail sender (Gmail REST Stage 1 + mail:config admin cmds) ── */
+async function testOrgMail() {
+  console.log('\n[10] Org-mail sender — Gmail REST helper + admin mail:config/mail:status');
+
+  /* ── gmail-rest.ts unit test against a stubbed fetch ── */
+  console.log('  · gmail-rest — token refresh, raw MIME send, per-isolate token cache');
+  const gm: any = await import(pathToFileURL(join(ROOT, 'cors-relay', 'gmail-rest.ts')).href);
+  const realFetch = (globalThis as any).fetch;
+  const tokenCalls: any[] = [];
+  const sendCalls: any[] = [];
+  (globalThis as any).fetch = async (input: any, init?: any) => {
+    const url = String(typeof input === 'string' ? input : input.url);
+    if (url.startsWith('https://oauth2.googleapis.com/token')) {
+      tokenCalls.push({ url, body: String(init?.body || '') });
+      return new Response(JSON.stringify({ access_token: 'AT1', expires_in: 3600, token_type: 'Bearer' }), { status: 200 });
+    }
+    if (url.startsWith('https://gmail.googleapis.com/gmail/v1/users/me/messages/send')) {
+      sendCalls.push({ auth: String(init?.headers?.Authorization || ''), body: String(init?.body || '') });
+      return new Response(JSON.stringify({ id: 'MSG1' }), { status: 200 });
+    }
+    throw new Error('unexpected fetch in gmail-rest test: ' + url);
+  };
+  try {
+    gm.resetGmailTokenCache();
+    await gm.sendGmailRest(
+      { clientId: 'ci', clientSecret: 'cs', refreshToken: 'rt', from: 'notification@caucasusauto.com' },
+      { to: 'viewer@caucasusauto.com', subject: 'Your JiraPulse access code', text: 'Your one-time access code for JiraPulse is:\n\n123456' },
+    );
+    assert.equal(tokenCalls.length, 1, 'exactly one token refresh');
+    assert.ok(tokenCalls[0].body.includes('grant_type=refresh_token'), 'refresh flow must use the refresh_token grant');
+    assert.equal(sendCalls.length, 1, 'exactly one gmail send');
+    assert.equal(sendCalls[0].auth, 'Bearer AT1', 'send must carry the refreshed access token');
+    const raw = JSON.parse(sendCalls[0].body).raw as string;
+    const mime = Buffer.from(raw.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    assert.ok(mime.includes('From: JiraPulse <notification@caucasusauto.com>'), 'sender must be the org mailbox');
+    assert.ok(mime.includes('To: <viewer@caucasusauto.com>'), 'recipient must be carried');
+    assert.ok(/123456/.test(mime), 'the code must travel in the message body');
+    /* token cache: a second send must NOT refresh again */
+    await gm.sendGmailRest(
+      { clientId: 'ci', clientSecret: 'cs', refreshToken: 'rt', from: 'notification@caucasusauto.com' },
+      { to: 'viewer2@caucasusauto.com', subject: 'S', text: 'x 654321' },
+    );
+    assert.equal(tokenCalls.length, 1, 'the access token must be reused while fresh');
+    assert.equal(sendCalls.length, 2, 'second send went through');
+    gm.resetGmailTokenCache();
+  } finally {
+    (globalThis as any).fetch = realFetch;
+  }
+
+  /* ── admin cmds: mail:config partial upsert + merge; mail:status without secrets ── */
+  console.log('  · mail:config — admin-only partial upsert; mail:status — configured flag, no secrets');
+  resetState(); seedStandardWorld();
+  const admTok = await R.mintSession(ADMIN_EMAIL, 'google');
+  const usrTok = await R.mintSession(VIEWER_EMAIL, 'email');
+  const deny = await handlerUrl('?cmd=mail:config', { method: 'POST', headers: { 'x-jp-session': usrTok, 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId: 'x' }) });
+  assert.equal(deny.status, 401, 'a non-admin session must not configure the sender');
+  const p1 = await handlerUrl('?cmd=mail:config', { method: 'POST', headers: { 'x-jp-session': admTok, 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId: 'ci.apps.googleusercontent.com' }) });
+  assert.equal(p1.status, 200);
+  assert.equal(((await p1.json()) as any).configured, false, 'partial config is not complete yet');
+  const p2 = await handlerUrl('?cmd=mail:config', { method: 'POST', headers: { 'x-jp-session': admTok, 'Content-Type': 'application/json' }, body: JSON.stringify({ clientSecret: 'GOCSPIX-secret', refreshToken: '1//0refreshtoken', from: 'notification@caucasusauto.com' }) });
+  assert.equal(p2.status, 200);
+  const saved = (blobMock.store.get(R.MAIL_CONFIG_KEY) || {}) as Record<string, string>;
+  assert.equal(saved.clientId, 'ci.apps.googleusercontent.com', 'the first partial write must be preserved (merge)');
+  assert.equal(saved.from, 'notification@caucasusauto.com');
+  assert.ok(saved.clientSecret, 'the secret must be stored server-side');
+  const st = await handlerUrl('?cmd=mail:status', { headers: { 'x-jp-session': admTok } });
+  const stj = (await st.json()) as any;
+  assert.equal(st.status, 200);
+  assert.equal(stj.configured, true);
+  assert.ok(!JSON.stringify(stj).includes('GOCSPIX') && !JSON.stringify(stj).includes('1//0refreshtoken'), 'mail:status must never leak secrets');
+  const noAuth = await handlerUrl('?cmd=mail:status', {});
+  assert.equal(noAuth.status, 401, 'mail:status is admin-only');
+}
+
 /* ── CF migration: the worker graph parses, links and stays in sync ────
    The Cloudflare deployment (cors-relay-cf/) reuses the SAME four relay
    modules; only the two platform adapters are host-specific. This test
@@ -1095,7 +1169,7 @@ async function test30NovRound3() {
    resolve) and exposes the Workers fetch() entrypoint. */
 async function testCfGraph() {
   const cfDir = join(ROOT, 'cors-relay-cf');
-  for (const f of ['shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts']) {
+  for (const f of ['shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'gmail-rest.ts']) {
     copyFileSync(join(ROOT, 'cors-relay', f), join(cfDir, f));
   }
   const mod: any = await import(pathToFileURL(join(cfDir, 'index.ts')).href);
@@ -1126,6 +1200,7 @@ await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);
 await test('30 Nov round 3 — trusted-IP identity, CSP strictness, no inline scripts', test30NovRound3);
+await test('Org-mail sender — gmail-rest helper + admin mail cmds', testOrgMail);
 await test('CF migration — worker graph in sync, parses and links', testCfGraph);
 await test('node --check on all shipped bundles', testSyntax);
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);

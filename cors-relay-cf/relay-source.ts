@@ -47,6 +47,7 @@ import {
   orgEmailOk, peekSession, sessionPublic, sessionsEnforced, setEnforceFlag,
   startEmailCode, verifyEmailCode, verifyGoogleIdToken,
 } from "./auth.ts";
+import { readMailConfig, saveMailConfig, mailConfigComplete } from "./email.ts";
 
 const ALLOWED_HOST = /(^|\.)atlassian\.net$/i;
 
@@ -165,7 +166,7 @@ const RATE_LIMITS: Record<string, { limit: number; windowMs: number }> = {
 };
 const WRITE_CMDS = new Set([
   'publish:set', 'publish:clear', 'creds:set', 'sla:set', 'admin:rotate',
-  'desk:allow', 'desk:disallow', 'auth:enforce',
+  'desk:allow', 'desk:disallow', 'auth:enforce', 'mail:config',
 ]);
 const rateBuckets = new Map<string, { n: number; resetAt: number }>();
 
@@ -461,6 +462,33 @@ async function route(request: Request): Promise<Response> {
         }
         await blob.setJSON(ADMIN_KEY, next);
         return json({ ok: true, rotatedAt: Date.now() });
+      }
+      if (cmd === 'mail:config') {
+        /* admin-only: store (partially update) the ORG mailbox OAuth config
+           used by the Gmail-REST Stage-1 sender. Only fingerprints/booleans
+           are ever returned — never the stored secrets. Admin SESSION or
+           admin token both work (same dual check as auth:enforce). */
+        const sessM = await authSession(request);
+        if (!(!!sessM && sessM.admin === true) && !(await adminAuthed(request))) {
+          return json({ error: 'admin auth required' }, 401);
+        }
+        const body = await request.json().catch(() => null);
+        const saved = await saveMailConfig({
+          clientId: body?.clientId,
+          clientSecret: body?.clientSecret,
+          refreshToken: body?.refreshToken,
+          from: body?.from,
+        });
+        return json({ ok: true, configured: mailConfigComplete(saved), from: saved.from || null });
+      }
+      if (cmd === 'mail:status') {
+        /* admin-only: is the org mailbox sender configured? (no secrets) */
+        const sessS = await authSession(request);
+        if (!(!!sessS && sessS.admin === true) && !(await adminAuthed(request))) {
+          return json({ error: 'admin auth required' }, 401);
+        }
+        const cfg = await readMailConfig();
+        return json({ ok: true, configured: mailConfigComplete(cfg), from: cfg?.from || null });
       }
 
       /* ── session backend (18 Nov review, Phase 2) ──
