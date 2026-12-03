@@ -30,4 +30,7 @@ _tests/_combined.ts
 _tests/_debug.ts
 cors-relay-cf/.wrangler/
 cors-relay-cf/node_modules/
+cors-relay-cf/.dev.vars
+.env
+.env.*.local
 JiraPulse-security-remediation-and-devops-requests.pdf

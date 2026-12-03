@@ -1,0 +1,16 @@
+{
+  "name": "jirapulse-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "JiraPulse backend relay as a Cloudflare Worker (migrated from Val Town; see DEPLOYMENT.md)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail",
+    "kv:create": "wrangler kv namespace create JP_KV"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

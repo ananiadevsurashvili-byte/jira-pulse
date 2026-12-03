@@ -1172,6 +1172,15 @@ async function testCfGraph() {
   for (const f of ['shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'gmail-rest.ts']) {
     copyFileSync(join(ROOT, 'cors-relay', f), join(cfDir, f));
   }
+  /* acceptance criterion: NO runtime dependency on Val Town may remain in
+     the worker sources (URL or esm.town imports) — comment mentions are
+     allowed, so strip comments first like the import check does */
+  const valPat = /web\.val\.run|esm\.town/;
+  for (const f of ['index.ts', 'blob.ts', 'email.ts', 'gmail-rest.ts', 'shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'wrangler.jsonc', 'package.json']) {
+    const src = readFileSync(join(cfDir, f), 'utf8');
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1 ');
+    assert.ok(!valPat.test(code), `${f} must not reference Val Town (web.val.run / esm.town) in code`);
+  }
   const mod: any = await import(pathToFileURL(join(cfDir, 'index.ts')).href);
   assert.ok(mod.default && typeof mod.default.fetch === 'function',
     'the worker default export must expose fetch()');
