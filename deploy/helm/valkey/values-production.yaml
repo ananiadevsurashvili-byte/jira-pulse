@@ -1,0 +1,23 @@
+# JiraPulse Valkey — PRODUCTION (namespace main) override, layered on
+# valkey/values.yaml by deploy_valkey_production (HELM_VALUES_FILE_PRODUCTION).
+#
+# Static local PersistentVolume, pre-bound to the claim by the chart — no
+# dynamic provisioner needed (a plain local-path PVC stayed Pending:
+# "pod has unbound immediate PersistentVolumeClaims"). Same pattern as the
+# previous single-container release (worker02:/opt/jirapulse-data).
+#
+# BEFORE the first deploy, on the node:   sudo mkdir -p /opt/jirapulse-valkey-data
+# (the volume-permissions init container then chowns it to 999:1000).
+# The PV pins the Valkey pod to that node: back the directory up
+# (docs/PERSISTENCE.md §4).
+#
+# claimName differs from values.yaml on purpose: the Pending claim
+# "jirapulse-valkey-data" left by the first attempt cannot be re-pointed to
+# this PV (PVC spec is immutable) and is not deleted automatically.
+persistence:
+  claimName: jirapulse-valkey-local
+  storageClass: ""
+  size: 10Gi
+  local:
+    path: /opt/jirapulse-valkey-data
+    nodeName: worker02

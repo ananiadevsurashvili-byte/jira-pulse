@@ -23,7 +23,7 @@ Browser ──► HAProxy ingress  jirapulse[-test].caucasusauto.com
 |---|---|---|---|
 | `jirapulse` | `$CI_REGISTRY_IMAGE` (`docker/frontend/Dockerfile`) | `deploy/helm/values*.yaml` | `/` |
 | `jirapulsebackend` | `$CI_REGISTRY_IMAGE/backend` (`docker/backend/Dockerfile`) | `deploy/helm/backend/values.yaml` | `/api` |
-| `jirapulsevalkey` | `public.ecr.aws/valkey/valkey:8.1-alpine` | `deploy/helm/valkey/values.yaml` (+ `values-test.yaml` on test) | none |
+| `jirapulsevalkey` | `public.ecr.aws/valkey/valkey:8.1-alpine` | `deploy/helm/valkey/values.yaml` + `values-test.yaml` / `values-production.yaml` | none |
 
 - **Same origin:** pages call `/api/?cmd=…`; the ingress routes `/api` (Prefix)
   to the backend, everything else to nginx. No CORS, no third-party relay.
@@ -68,7 +68,10 @@ across restarts. To re-apply a seed, delete the key (PERSISTENCE.md §5).
 3. Cluster: egress to `public.ecr.aws`; the deploy identity may create/patch
    Secrets and NetworkPolicies in `main` / `cai-test`.
 4. Storage:
-   - production: `local-path` StorageClass → Valkey PVC 10 Gi;
+   - production: static local PV, 10 Gi, on `worker02:/opt/jirapulse-valkey-data`
+     (`deploy/helm/valkey/values-production.yaml`; a dynamic `local-path` PVC
+     stayed Pending). Create the directory first:
+     `sudo mkdir -p /opt/jirapulse-valkey-data` on worker02;
    - test: no local-path provisioner → Valkey on an emptyDir
      (`deploy/helm/valkey/values-test.yaml`; data resets when the pod is
      rescheduled). Check `kubectl get storageclass` and switch to one of the
@@ -139,7 +142,8 @@ which the ingress sets; client-supplied values cannot reset a limit (tested).
 
 - **One Valkey pod:** a Valkey restart gives 2–6 s of `503 + Retry-After` on
   store-backed `/api` calls (pages and `ping` unaffected). Production data is
-  on one node's disk (`local-path`): back it up (PERSISTENCE.md §4).
+  on one node's disk (worker02): back it up (PERSISTENCE.md §4); if worker02 is
+  down, Valkey cannot start elsewhere.
 - **Rate limits per client IP** (unchanged): e.g. `auth:whoami` 60/min. Users
   behind one office NAT IP share it — watch for 429 after go-live.
 - **NetworkPolicy** is enforced only if the cluster CNI supports it; check with

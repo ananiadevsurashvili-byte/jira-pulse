@@ -26,7 +26,7 @@ rejects writes instead of silently dropping sessions.
 ## 2. Durability settings
 
 - AOF `appendfsync everysec`: at most about 1 s of writes is lost on a crash. RDB snapshots run as well.
-- PVC `jirapulse-valkey-data` is 10 Gi on `local-path` (production; test uses an emptyDir, see DEPLOYMENT.md §3), `ReadWriteOnce`. It is created once and carries `helm.sh/resource-policy: keep`, so a `helm uninstall` or rollback never deletes it.
+- Production: PVC `jirapulse-valkey-local` (10 Gi, `ReadWriteOnce`) pre-bound to the static local PV `jirapulse-valkey-local-pv` = `worker02:/opt/jirapulse-valkey-data` (`deploy/helm/valkey/values-production.yaml`). Both carry `helm.sh/resource-policy: keep`, so a `helm uninstall` or rollback never deletes them. Test: emptyDir (DEPLOYMENT.md §3).
 - One pod with `strategy: Recreate`: never two writers on the volume.
 - Auth is required (`requirepass` from Secret `jirapulse-env`, key `JP_VALKEY_PASSWORD`). The password is passed in a 0600 include file, not on the command line.
 
@@ -55,7 +55,7 @@ kubectl -n $NS cp ${POD#pod/}:/data/dump.rdb ./jirapulse-valkey-$(date +%F).rdb 
 
 Restore:
 1. `kubectl -n $NS scale deploy/jirapulsevalkey-cai --replicas=0`
-2. Copy `dump.rdb` into the PVC with a helper pod that mounts `jirapulse-valkey-data`, and remove `/data/appendonlydir`.
+2. Copy `dump.rdb` into the PVC with a helper pod that mounts `jirapulse-valkey-local` (or write it directly to `/opt/jirapulse-valkey-data` on worker02), and remove `/data/appendonlydir`.
 3. Scale back to 1. Valkey loads the RDB and starts a new AOF.
 
 Run the backup on a schedule (for example a CronJob, or as part of node backups) because the volume is node-local.
@@ -89,4 +89,6 @@ explicit decision outside this deployment.
 | `/api` 503 `storage temporarily unavailable` | Valkey is restarting or unreachable. It is transient, and clients retry. |
 | backend `/readyz` → store unavailable, Valkey itself healthy | NetworkPolicy: the backend pods must carry `app.kubernetes.io/instance=jirapulsebackend` (release name). |
 | Valkey CrashLoop "refusing to start without auth" | Secret `jirapulse-env` is missing `JP_VALKEY_PASSWORD`. Check the Vault `.env` and the deploy-job log line `Secret jirapulse-env applied`. |
+| Valkey Pending: "unbound immediate PersistentVolumeClaims" | the claim has no PV: production must use `values-production.yaml` (static PV); `kubectl get pv jirapulse-valkey-local-pv` must show `Bound`. |
+| Valkey Pending: node affinity / volume node conflict | the static PV pins the pod to worker02 — the node must be Ready and `/opt/jirapulse-valkey-data` must exist on it. |
 | `volume-write-check` fails (production) | The PVC is not mounted or not writable by uid 999. Check the `volume-permissions` init log. |

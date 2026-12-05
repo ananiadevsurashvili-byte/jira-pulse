@@ -60,9 +60,9 @@ deploy_backend_production:
   HELM_IMAGE_REPOSITORY: "public.ecr.aws/valkey/valkey"
   HELM_IMAGE_TAG: "8.1-alpine"
   HELM_VALUES_FILE: "deploy/helm/valkey/values.yaml"
-  # test: emptyDir until the test cluster has persistent storage; production: PVC (values.yaml)
+  # test: emptyDir (no provisioner); production: static local PV on one node
   HELM_VALUES_FILE_TEST: "deploy/helm/valkey/values-test.yaml"
-  HELM_VALUES_FILE_PRODUCTION: ""
+  HELM_VALUES_FILE_PRODUCTION: "deploy/helm/valkey/values-production.yaml"
 
 deploy_valkey_test:
   extends: deploy_test
