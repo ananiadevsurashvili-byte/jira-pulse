@@ -10,7 +10,14 @@ export JP_PORT="${JP_PORT:-8787}"
 export JP_BIND="${JP_BIND:-127.0.0.1}"
 export JP_DATA_DIR="${JP_DATA_DIR:-/data/jirapulse}"
 
-mkdir -p "$JP_DATA_DIR" 2>/dev/null || true
+# the state dir must be writable; without the mounted volume (envs that run
+# persistence off) fall back to the container fs — state resets on restart
+if ! mkdir -p "$JP_DATA_DIR" 2>/dev/null || [ ! -w "$JP_DATA_DIR" ]; then
+  JP_DATA_DIR="/tmp/jirapulse-data"
+  mkdir -p "$JP_DATA_DIR"
+  export JP_DATA_DIR
+  echo "jirapulse: state dir not writable, falling back to $JP_DATA_DIR (ephemeral)"
+fi
 
 node --experimental-strip-types /app/cors-relay-node/server.ts &
 

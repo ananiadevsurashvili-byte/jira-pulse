@@ -7,7 +7,15 @@
 #                             "jirapulse-data-pv" on that node/directory and
 #                             pins the pod there (directory must exist on the
 #                             node beforehand; owner fixed to 101:101 at start).
+#
+# 6 Dec 2026 (cutover): the TEST cluster has no local-path provisioner, so the
+# PVC stays Pending and the pod never starts (whole environment 503s). The test
+# environment runs WITHOUT the state volume until DevOps pins a node above —
+# the relay then keeps its state on the container filesystem (/tmp fallback,
+# start-relay.sh) which resets on restart. Test state is not precious; the
+# production volume (bound, local-path) is unaffected.
 persistence:
+  enabled: false
   local:
     path: ""        # e.g. /opt/local-path-provisioner/jirapulse-data
     nodeName: ""    # kubernetes.io/hostname of the node
