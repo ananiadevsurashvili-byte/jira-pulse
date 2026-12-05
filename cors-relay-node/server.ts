@@ -74,9 +74,11 @@ export async function fetchHandler(req: IncomingMessage, body: string | null): P
 /* initialize storage + one-time admin seed without listening (tests, embedders) */
 export async function initRelay(opts?: { dataDir?: string }): Promise<void> {
   if (ready) return;
-  bindBlob(opts?.dataDir || process.env.JP_DATA_DIR || 'jirapulse-data');
+  const dir = opts?.dataDir || process.env.JP_DATA_DIR || 'jirapulse-data';
+  bindBlob(dir);
   await seedAdminToken(ADMIN_KEY);
   ready = true;
+  console.log(`jirapulse relay initialized (data dir: ${dir})`);
 }
 
 /* startListening: initialize, then node:http on JP_PORT/JP_BIND */
@@ -112,7 +114,7 @@ export async function startServer(opts?: { dataDir?: string; port?: number; bind
     server.once('error', rej);
     server.listen(port, bindIp, () => res());
   });
-  console.log(`jirapulse relay listening on ${bindIp}:${port} (data dir: ${dataDir})`);
+  console.log(`jirapulse relay listening on ${bindIp}:${port}`);
 }
 
 /* run directly: `node cors-relay-node/server.ts` */
