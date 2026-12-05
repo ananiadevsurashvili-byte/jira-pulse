@@ -8,12 +8,10 @@ variables:
   INGRESS_HOST_TEST: "jirapulse-test.caucasusauto.com"
   INGRESS_HOST_PRODUCTION: "jirapulse.caucasusauto.com"
 
-# ── Backend (Cloudflare Worker) pipeline ──────────────────────────────
-# The backend lives in cors-relay-cf/ and deploys with wrangler, not the
-# docker/helm flow above. Tests run on every push and MR; the Cloudflare
-# deploy is MANUAL, on the default branch only, and requires the PROTECTED
-# CI/CD variables CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (wrangler
-# reads both env names natively). Full instructions: DEPLOYMENT.md §7.
+# ── Backend test job (k8s container migration, see DEPLOYMENT.md) ─────
+# The backend (cors-relay-node/) runs INSIDE the app container next to
+# nginx; the frontend docker/helm flow above is unchanged. This job runs
+# the full offline test suite on every push and MR — zero npm deps:
 backend_tests:
   image: node:26-bookworm-slim
   stage: build
@@ -22,19 +20,3 @@ backend_tests:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-
-cf_deploy:
-  image: node:26-bookworm-slim
-  stage: deploy
-  needs: [backend_tests]
-  environment:
-    name: production
-  rules:
-    # manual approval required; only after the MR reached the default branch
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CLOUDFLARE_API_TOKEN'
-      when: manual
-  script:
-    - cd cors-relay-cf
-    - npm ci
-    - npx wrangler deploy
-    - echo "Deployed. Run the smoke checks from DEPLOYMENT.md §10 against the worker URL."

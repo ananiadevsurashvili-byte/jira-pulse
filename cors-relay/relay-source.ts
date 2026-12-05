@@ -53,7 +53,7 @@ const ALLOWED_HOST = /(^|\.)atlassian\.net$/i;
 
 /* blob keys (Val Town blobs are account-scoped, so prefix for safety) */
 const PUB_KEY = "jirapulse_publish_v1";
-const ADMIN_KEY = "jirapulse_publish_admin_v1";
+export const ADMIN_KEY = "jirapulse_publish_admin_v1";
 /* SLA goals shared by the logistics admin dashboard + public desk task list.
    Admin sets them once (?cmd=sla:set, x-jp-admin guarded); both surfaces read
    ?cmd=sla:get so the computed in/out-of-SLA numbers always match. No blobs →
