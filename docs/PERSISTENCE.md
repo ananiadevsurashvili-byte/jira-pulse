@@ -24,26 +24,35 @@ restricted access).
 
 ## 2. Kubernetes configuration
 
-Defined in [`deploy/helm/values.yaml`](../deploy/helm/values.yaml), applied by
-the shared DevOps pipeline through `HELM_VALUES_FILE` (requires cai chart
-`>= 0.7.0`, pinned with `CAI_CHART_VERSION` in `.gitlab-ci.yml`).
+Defined in [`deploy/helm/values.yaml`](../deploy/helm/values.yaml) plus the
+per-environment [`values-test.yaml`](../deploy/helm/values-test.yaml) /
+[`values-production.yaml`](../deploy/helm/values-production.yaml), applied by
+the shared DevOps pipeline through `HELM_VALUES_FILE` /
+`HELM_VALUES_FILE_<ENV>` (requires cai chart `>= 0.7.1`, pinned with
+`CAI_CHART_VERSION` in `.gitlab-ci.yml`).
 
 | Setting | Value |
 |---|---|
-| PVC | `jirapulse-data`, StorageClass `nfs`, `10Gi`, `ReadWriteMany` |
+| PVC | `jirapulse-data`, StorageClass `local-path`, `10Gi`, `ReadWriteOnce` |
+| Volume placement | **default:** `local.path` empty → the local-path provisioner creates the directory on the node the pod is first scheduled to and keeps the pod on that node. **Fixed node:** set `local.path` + `local.nodeName` in `values-<env>.yaml` → the chart creates the static local PV `jirapulse-data-pv` there (directory must exist) and pins the pod to that node. |
 | Mount / env | `/data/jirapulse`, `JP_DATA_DIR=/data/jirapulse` |
 | Replicas / HPA | `1` / disabled — the store is single-writer (last-writer-wins) |
 | Strategy | `Recreate` — the old pod stops before the new one starts (short downtime per deploy, never two writers) |
 | Process user | uid/gid `101` (nginx-unprivileged), `runAsNonRoot`, `fsGroup: 101` |
-| Init containers | `volume-permissions` (root, best-effort `chown 101:101`), `volume-write-check` (uid 101, **fails the pod** if the volume is not writable) |
+| Init containers | `volume-permissions` (root, `chown 101:101` — host-path volumes ignore `fsGroup`), `volume-write-check` (uid 101, **fails the pod** unless the volume is mounted and writable) |
 
 **PVC lifecycle.** The chart creates the claim on first install only and
 annotates it `helm.sh/resource-policy: keep`. After that it is not part of
 the Helm release any more: `helm upgrade --force`, `--atomic` rollbacks and
 `helm uninstall` never touch it. Resize or delete it with `kubectl` only.
 
-> Do not raise `replicaCount` or enable HPA: RWX would allow it, but
+> Do not raise `replicaCount` or enable HPA: the store is single-writer and
 > concurrent writers would silently overwrite each other's state.
+
+> **Local volume trade-off:** the data lives on ONE node's disk. If that node
+> is down, the pod stays `Pending` until it is back (no failover), and losing
+> the disk loses the data — the backups in §4 are mandatory. Draining that
+> node (maintenance) means downtime for JiraPulse.
 
 ## 3. Verify persistence (test environment first)
 
@@ -79,7 +88,15 @@ diff /tmp/pvc-uid-before <(kubectl -n $NS get pvc jirapulse-data -o jsonpath='{.
 curl -s "$BASE/?cmd=sla:get" -H "x-jp-admin: $ADMIN"           # still the same values
 ```
 
-Pass criteria: PVC `Bound`/`ReadWriteMany`/`nfs`; write-check `OK … uid 101`;
+Also check where the data lives:
+
+```bash
+PV=$(kubectl -n $NS get pvc jirapulse-data -o jsonpath='{.spec.volumeName}')
+kubectl get pv $PV -o jsonpath='{.spec.local.path}{.spec.hostPath.path}{"  node: "}{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}{"\n"}'
+kubectl -n $NS get pod -l app.kubernetes.io/instance=jirapulse -o wide   # NODE must match
+```
+
+Pass criteria: PVC `Bound`/`ReadWriteOnce`/`local-path`, pod on the PV's node; write-check `OK … uid 101`;
 values identical after pod deletion and after a redeploy; PVC UID unchanged.
 
 ## 4. Backup
@@ -102,17 +119,20 @@ in Git, tickets or chat.
 
 ### 4.2 Scheduled
 
-Preferred: include the PV's NFS export in the NFS server's snapshot/backup
-schedule (daily, keep ≥ 14 days). Find the export path:
+Back up the directory on the node's disk daily (keep ≥ 14 days) with the
+node backup tooling, or schedule the §4.1 command from a CI job / cron
+host. Find the node and directory:
 
 ```bash
 PV=$(kubectl -n main get pvc jirapulse-data -o jsonpath='{.spec.volumeName}')
-kubectl get pv $PV -o jsonpath='{.spec.nfs.server}:{.spec.nfs.path}{.spec.csi.volumeAttributes}{"\n"}'
+kubectl get pv $PV -o jsonpath='{.spec.local.path}{.spec.hostPath.path}{"  node: "}{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}{"\n"}'
 ```
 
 Also confirm the StorageClass will not destroy data if the claim is ever
-deleted: `kubectl get sc nfs -o jsonpath='{.reclaimPolicy}'` should be
-`Retain` (or the provisioner should archive on delete).
+deleted: `kubectl get sc local-path -o jsonpath='{.reclaimPolicy}'`. The
+local-path provisioner usually defaults to `Delete` (the directory is
+removed with the PV); the chart's static PV (fixed-node mode) uses `Retain`.
+Never delete the PVC without a fresh backup.
 
 ## 5. Restore
 
@@ -156,8 +176,10 @@ cutover and after any storage change.
 
 | Symptom | Cause / fix |
 |---|---|
-| Pod stuck in `Init:CrashLoopBackOff`, write-check `ERROR … not writable by uid 101` | NFS export not writable by 101 and `chown` refused (`root_squash`). Fix ownership on the NFS server (`chown -R 101:101 <export>`), or use a provisioner that creates dirs `0777`/with the right owner. |
+| Pod stuck in `Init:CrashLoopBackOff`, write-check `ERROR … not writable by uid 101` | `volume-permissions` disabled or refused: on the node run `chown -R 101:101 <dir>` (dir from §4.2), or re-enable `volumePermissions`. |
+| write-check `ERROR: no volume mounted` | The PVC is not mounted at `/data/jirapulse` — check `persistence.mountPath` and the Deployment's volumes. |
+| Pod `Pending`, event `node(s) didn't match PersistentVolume's node affinity` | The PV's node is down/cordoned (local volume). Bring the node back, or restore a backup onto a new volume (§5). |
 | `volume-permissions` rejected by admission | Namespace enforces Pod Security `restricted` (root init container). Pre-own the export as 101 and set `persistence.volumePermissions.enabled: false`. |
-| PVC `Pending` | StorageClass `nfs` missing or provisioner down: `kubectl get sc nfs`, provisioner logs. |
-| Need more space | NFS quotas are provisioner-specific; `kubectl patch pvc jirapulse-data -p '{"spec":{"resources":{"requests":{"storage":"20Gi"}}}}'` only if the class allows expansion. Changing `size` in values has no effect after creation. |
+| PVC `Pending` | Default mode: StorageClass `local-path` missing or provisioner down (`kubectl get sc local-path`, provisioner logs; with `WaitForFirstConsumer` the PVC binds only once the pod is scheduled). Fixed-node mode: `local.path` directory missing on the node, or PV/PVC mismatch (`kubectl describe pvc jirapulse-data`). |
+| Need more space | local-path does not enforce the size (the node disk is the limit) — watch the node's free space; `kubectl patch pvc jirapulse-data -p '{"spec":{"resources":{"requests":{"storage":"20Gi"}}}}'` only if the class allows expansion. Changing `size` in values has no effect after creation. |
 | State lost after redeploy | Check the PVC UID (§3 step 5) and that `JP_DATA_DIR` in the pod is `/data/jirapulse`: `kubectl exec deploy/jirapulse-cai -c cai -- printenv JP_DATA_DIR`. |

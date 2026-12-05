@@ -9,9 +9,12 @@ variables:
   INGRESS_HOST_PRODUCTION: "jirapulse.caucasusauto.com"
   # Helm overrides for the shared cai chart (persistent state volume).
   # Needs the DevOps frontend template with HELM_VALUES_FILE support and
-  # cai chart >= 0.7.0 published. Runbook: docs/PERSISTENCE.md
+  # cai chart >= 0.7.1 published (local PV support). Per-environment
+  # local volume placement in values-<env>.yaml. Runbook: docs/PERSISTENCE.md
   HELM_VALUES_FILE: "deploy/helm/values.yaml"
-  CAI_CHART_VERSION: "0.7.0"
+  HELM_VALUES_FILE_TEST: "deploy/helm/values-test.yaml"
+  HELM_VALUES_FILE_PRODUCTION: "deploy/helm/values-production.yaml"
+  CAI_CHART_VERSION: "0.7.1"
 
 # ── Backend test job (k8s container migration, see DEPLOYMENT.md) ─────
 # The backend (cors-relay-node/) runs INSIDE the app container next to

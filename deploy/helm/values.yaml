@@ -1,7 +1,10 @@
-# JiraPulse overrides for the shared "cai" Helm chart (>= 0.7.0).
+# JiraPulse overrides for the shared "cai" Helm chart (>= 0.7.1).
 # Applied to every environment by the DevOps frontend template through
-# HELM_VALUES_FILE (see .gitlab-ci.yml); the template's --set flags
-# (image, ingress host, ASPNETCORE_ENVIRONMENT) still take precedence.
+# HELM_VALUES_FILE; the optional fixed node / host path of the local volume
+# is set per environment in values-test.yaml / values-production.yaml
+# (HELM_VALUES_FILE_TEST / _PRODUCTION, layered on top of this file).
+# The template's --set flags (image, ingress host, ASPNETCORE_ENVIRONMENT)
+# still take precedence.
 # Persistence runbook (backup/restore/verification): docs/PERSISTENCE.md
 
 # single writer: the relay keeps its state as JSON files (last-writer-wins)
@@ -33,13 +36,22 @@ envVars:
 persistence:
   enabled: true
   claimName: jirapulse-data
-  storageClass: nfs
+  # local disk of one node (no NFS). A local volume lives on exactly one
+  # node: ReadWriteOnce, no failover - back it up (docs/PERSISTENCE.md)
+  storageClass: local-path
   accessModes:
-    - ReadWriteMany
+    - ReadWriteOnce
   size: 10Gi
   mountPath: /data/jirapulse
-  # NFS ignores fsGroup for most provisioners: chown once as root (best effort),
-  # then verify uid 101 can write before the app starts
+  # Empty persistence.local.path (default) = dynamic provisioning by the
+  # local-path StorageClass. Set local.path + local.nodeName per environment
+  # (values-<env>.yaml) to pin the data to a fixed node/directory instead.
+  # Hard gate: the app never starts unless the volume is mounted at
+  # mountPath and writable by uid 101.
+  volumeCheck:
+    enabled: true
+  # chown once as root so uid 101 owns the directory (host-path volumes
+  # ignore fsGroup)
   volumePermissions:
     enabled: true
     owner: "101:101"
