@@ -1,0 +1,32 @@
+# JiraPulse Valkey — TEST cluster (namespace cai-test) override.
+# Layered on top of valkey/values.yaml (HELM_VALUES_FILE_TEST of the
+# deploy_valkey_test job). Production keeps the persistent local-path PVC
+# from values.yaml (no production override).
+#
+# Storage: the test cluster has NO local-path provisioner (finding from the
+# 5 Dec 2026 single-container deploy: the PVC stayed Pending, the pod never
+# started). Until a persistent option is confirmed with
+#   kubectl --kubeconfig <test> get storageclass
+# test Valkey keeps its data in an emptyDir: it survives container restarts
+# but NOT pod rescheduling/redeploys — test sessions/config then reset
+# (admins re-run creds:set / publish:set). Replace this file's content with
+# ONE of the persistent variants below as soon as one is available:
+#
+#   a) a StorageClass with a dynamic provisioner:
+#        persistence: {enabled: true, storageClass: <name>}
+#        volumeMountsEnabled: false
+#   b) a static local PV on one node (directory must exist on the node):
+#        persistence: {enabled: true, storageClass: "", local: {path: /opt/jirapulse-valkey, nodeName: <node>}}
+#        volumeMountsEnabled: false
+#   c) a static NFS PV:
+#        persistence: {enabled: true, storageClass: "", nfs: {server: <host>, path: /share/jirapulse-valkey-data}}
+#        volumeMountsEnabled: false
+persistence:
+  enabled: false
+volumeMountsEnabled: true
+volumes:
+  - name: data
+    emptyDir: {}
+volumeMounts:
+  - name: data
+    mountPath: /data

@@ -1,4 +1,4 @@
-# JiraPulse overrides for the shared "cai" Helm chart (>= 0.7.2).
+# JiraPulse overrides for the shared "cai" Helm chart (>= 0.7.4).
 # Applied to every environment by the DevOps frontend template through
 # HELM_VALUES_FILE; per-environment overrides live in values-test.yaml /
 # values-production.yaml (HELM_VALUES_FILE_TEST / _PRODUCTION, layered on top).

@@ -1,4 +1,4 @@
-# JiraPulse BACKEND (relay) on the shared "cai" chart (>= 0.7.2).
+# JiraPulse BACKEND (relay) on the shared "cai" chart (>= 0.7.4).
 # Helm release "jirapulsebackend" (the shared pipeline strips non-alphanumerics),
 # deployed by the deploy_backend_* jobs in .gitlab-ci.yml. Image:
 # $CI_REGISTRY_IMAGE/backend (docker/backend/Dockerfile).
@@ -47,7 +47,8 @@ envVars:
   # Service of the jirapulsevalkey release (same namespace)
   JP_VALKEY_URL: "redis://jirapulsevalkey-cai:6379/0"
   JP_SHUTDOWN_GRACE_MS: "20000"
-# JP_VALKEY_PASSWORD, SMTP_USER, SMTP_PASS, EMAIL_FROM, JP_SEED_ADMIN_TOKEN
+# JP_VALKEY_PASSWORD, SMTP_USER, SMTP_PASS, EMAIL_FROM, JP_SEED_ADMIN_TOKEN,
+# JP_SEED_JIRA_EMAIL, JP_SEED_JIRA_TOKEN (all from the Vault .env)
 envFrom:
   - secretRef:
       name: jirapulse-env

@@ -17,6 +17,8 @@
      JP_DATA_DIR          JSON-file store for local dev / tests when
                           JP_VALKEY_URL is unset (single process ONLY)
      JP_SEED_ADMIN_TOKEN  one-time admin token (set-if-absent)
+     JP_SEED_JIRA_EMAIL / JP_SEED_JIRA_TOKEN / JP_SEED_JIRA_DOMAIN
+                          one-time Jira read-only credentials (set-if-absent)
      JP_TRUSTED_PROXY_CIDRS  extra trusted L7 proxies in front of the ingress
      JP_SHUTDOWN_GRACE_MS drain time after SIGTERM     (default 20000)
      SMTP_USER/SMTP_PASS/EMAIL_FROM/SMTP_HOST/SMTP_PORT  org mailbox
@@ -30,7 +32,8 @@
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import * as path5 from "node:path";
 import { fileURLToPath } from "node:url";
-import { bindBlob, bindStoreFromEnv, closeStore, seedAdminToken, storeKind, storePing } from "./blob.ts";
+import { bindBlob, bindStoreFromEnv, closeStore, seedAdminToken, seedJiraCreds, storeKind, storePing } from "./blob.ts";
+import { CREDS_KEY } from "./shared.ts";
 import readRelayHandler, { ADMIN_KEY } from "./relay-source.ts";
 
 let ready = false;
@@ -88,6 +91,9 @@ export async function initRelay(opts?: { dataDir?: string }): Promise<void> {
   if (opts?.dataDir) bindBlob(opts.dataDir);
   else bindStoreFromEnv('jirapulse-data');
   await seedAdminToken(ADMIN_KEY);
+  const creds = await seedJiraCreds(CREDS_KEY);
+  if (creds === 'skipped') console.warn('WARNING: JP_SEED_JIRA_EMAIL and JP_SEED_JIRA_TOKEN must both be set — Jira credentials not seeded');
+  if (creds === 'seeded') console.log('Jira read-only credentials seeded from the environment');
   ready = true;
   console.log(`jirapulse relay initialized (store: ${storeKind()})`);
 }

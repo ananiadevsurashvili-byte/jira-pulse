@@ -26,7 +26,7 @@ rejects writes instead of silently dropping sessions.
 ## 2. Durability settings
 
 - AOF `appendfsync everysec`: at most about 1 s of writes is lost on a crash. RDB snapshots run as well.
-- PVC `jirapulse-valkey-data` is 2 Gi on `local-path`, `ReadWriteOnce`. It is created once and carries `helm.sh/resource-policy: keep`, so a `helm uninstall` or rollback never deletes it.
+- PVC `jirapulse-valkey-data` is 10 Gi on `local-path` (production; test uses an emptyDir, see DEPLOYMENT.md §3), `ReadWriteOnce`. It is created once and carries `helm.sh/resource-policy: keep`, so a `helm uninstall` or rollback never deletes it.
 - One pod with `strategy: Recreate`: never two writers on the volume.
 - Auth is required (`requirepass` from Secret `jirapulse-env`, key `JP_VALKEY_PASSWORD`). The password is passed in a 0600 include file, not on the command line.
 
@@ -35,7 +35,7 @@ rejects writes instead of silently dropping sessions.
 ```bash
 NS=main
 kubectl -n $NS exec deploy/jirapulsevalkey-cai -c cai -- sh -c \
-  'export VALKEYCLI_AUTH="$VALKEY_PASSWORD"; valkey-cli ping; valkey-cli info persistence | grep -E "aof_enabled|aof_last_write_status|rdb_last_bgsave_status"; valkey-cli --scan --pattern "jirapulse_*" | head'
+  'export REDISCLI_AUTH="$VALKEY_PASSWORD"; valkey-cli ping; valkey-cli info persistence | grep -E "aof_enabled|aof_last_write_status|rdb_last_bgsave_status"; valkey-cli --scan --pattern "jirapulse_*" | head'
 kubectl -n $NS exec deploy/jirapulsevalkey-cai -c cai -- valkey-cli ping   # must answer NOAUTH (auth enforced)
 kubectl -n $NS logs deploy/jirapulsebackend-cai | grep 'store: valkey'
 ```
@@ -49,7 +49,7 @@ is Ready, reload the page: you must still be signed in.
 ```bash
 NS=main; POD=$(kubectl -n $NS get pod -l app.kubernetes.io/instance=jirapulsevalkey -o name)
 # backup: consistent RDB snapshot, then copy it out
-kubectl -n $NS exec $POD -c cai -- sh -c 'export VALKEYCLI_AUTH="$VALKEY_PASSWORD"; valkey-cli bgsave; sleep 2; valkey-cli lastsave'
+kubectl -n $NS exec $POD -c cai -- sh -c 'export REDISCLI_AUTH="$VALKEY_PASSWORD"; valkey-cli bgsave; sleep 2; valkey-cli lastsave'
 kubectl -n $NS cp ${POD#pod/}:/data/dump.rdb ./jirapulse-valkey-$(date +%F).rdb -c cai
 ```
 
@@ -60,20 +60,26 @@ Restore:
 
 Run the backup on a schedule (for example a CronJob, or as part of node backups) because the volume is node-local.
 
-## 5. Admin token lost
+## 5. Re-apply a Vault seed (admin token / Jira credentials lost)
 
-Run `valkey-cli del jirapulse_publish_admin_v1`. Then restart the backend
-(`kubectl rollout restart deploy/jirapulsebackend-cai`), and the seed from
-`JP_SEED_ADMIN_TOKEN` applies again. Rotate the token afterwards with
-`?cmd=admin:rotate`.
+The `JP_SEED_*` values from Vault are written only while the key is empty.
+To apply them again, delete the key and restart the backend:
 
-## 6. Cleanup of the old single-container volume
+```bash
+kubectl -n $NS exec deploy/jirapulsevalkey-cai -c cai -- sh -c \
+  'export REDISCLI_AUTH="$VALKEY_PASSWORD"; valkey-cli del jirapulse_publish_admin_v1'   # or jirapulse_creds_v1
+kubectl -n $NS rollout restart deploy/jirapulsebackend-cai
+```
 
-The previous design's PVC `jirapulse-data` and PV `jirapulse-data-pv`
-(worker02:`/opt/jirapulse-data`) are unused and kept (`resource-policy: keep`).
-Once the new store is verified, delete them by hand:
-`kubectl -n main delete pvc jirapulse-data && kubectl delete pv jirapulse-data-pv`.
-The directory on worker02 stays until it is removed on the node.
+Rotate the admin token afterwards with `?cmd=admin:rotate`.
+
+## 6. The old single-container volume
+
+The previous release's PVC `jirapulse-data` (production: static local PV
+`jirapulse-data-pv`, worker02 `/opt/jirapulse-data`) is **not used** by the new
+releases and **not deleted** (`resource-policy: keep`). It is what the
+rollback to the single-container release (DEPLOYMENT.md §6) re-mounts. Removing it is a separate,
+explicit decision outside this deployment.
 
 ## 7. Troubleshooting
 
@@ -81,5 +87,6 @@ The directory on worker02 stays until it is removed on the node.
 |---|---|
 | backend pods NotReady, `/readyz` → `store unavailable` | Valkey pod Ready? Do `JP_VALKEY_PASSWORD` (backend) and `VALKEY_PASSWORD` (Valkey) come from the same Secret key? |
 | `/api` 503 `storage temporarily unavailable` | Valkey is restarting or unreachable. It is transient, and clients retry. |
+| backend `/readyz` → store unavailable, Valkey itself healthy | NetworkPolicy: the backend pods must carry `app.kubernetes.io/instance=jirapulsebackend` (release name). |
 | Valkey CrashLoop "refusing to start without auth" | Secret `jirapulse-env` is missing `JP_VALKEY_PASSWORD`. Check the Vault `.env` and the deploy-job log line `Secret jirapulse-env applied`. |
-| `volume-write-check` fails | The PVC is not mounted or not writable by uid 999. Check the `volume-permissions` init log. |
+| `volume-write-check` fails (production) | The PVC is not mounted or not writable by uid 999. Check the `volume-permissions` init log. |

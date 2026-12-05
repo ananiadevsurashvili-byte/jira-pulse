@@ -1,5 +1,12 @@
-# JiraPulse overrides for the test cluster (namespace cai-test).
+# JiraPulse frontend overrides for the test cluster (namespace cai-test).
 # Layered on top of values.yaml via HELM_VALUES_FILE_TEST.
 #
-# Persistence is disabled (stateless static nginx), so no local PV is
-# pinned to a node. See values.yaml.
+# The frontend is stateless static nginx: no volume, no node pinning. All
+# server-side state lives in the separate Valkey release (deploy/helm/valkey/).
+#
+# Note (from the single-container deploy, 5 Dec 2026): the TEST cluster has
+# no local-path provisioner — a PVC there stays Pending and the pod never
+# starts. This is why test Valkey storage is configured separately in
+# deploy/helm/valkey/values-test.yaml.
+persistence:
+  enabled: false

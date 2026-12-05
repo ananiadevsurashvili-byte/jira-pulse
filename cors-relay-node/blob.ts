@@ -25,9 +25,9 @@
       process (correct for exactly one process; never use it with more than
       one replica). Writes are atomic (temp file + rename).
 
-   One-time admin bootstrap: JP_SEED_ADMIN_TOKEN is written to the admin key
-   only when that key is absent (set-if-absent, race-free on Valkey), so later
-   rotations via admin:rotate are never clobbered. */
+   One-time bootstrap from Vault (set-if-absent, race-free on Valkey, so
+   later admin changes are never clobbered): JP_SEED_ADMIN_TOKEN → admin
+   token; JP_SEED_JIRA_EMAIL/_TOKEN/_DOMAIN → Jira read-only credentials. */
 import * as fs4 from "node:fs";
 import * as path4 from "node:path";
 import { Valkey } from "./valkey.ts";
@@ -228,4 +228,24 @@ export async function seedAdminToken(adminKey: string): Promise<void> {
   const seed = String(process.env.JP_SEED_ADMIN_TOKEN || '').trim();
   if (!seed || !store) return;
   await blob.update(adminKey, (cur) => (cur ? undefined : seed));   /* never clobber a live token */
+}
+
+/* one-time Jira read-only credentials seed (Vault .env → Secret → env):
+   JP_SEED_JIRA_EMAIL + JP_SEED_JIRA_TOKEN (+ optional JP_SEED_JIRA_DOMAIN).
+   Same record shape as ?cmd=creds:set; written only while the key is absent,
+   so credentials later changed by an admin are never overwritten. Returns
+   'seeded' | 'kept' | 'skipped' (env incomplete) | 'off' (no seed env). */
+export async function seedJiraCreds(credsKey: string): Promise<'seeded' | 'kept' | 'skipped' | 'off'> {
+  const email = String(process.env.JP_SEED_JIRA_EMAIL || '').trim();
+  const token = String(process.env.JP_SEED_JIRA_TOKEN || '').trim();
+  const domain = String(process.env.JP_SEED_JIRA_DOMAIN || 'caucasusauto.atlassian.net').trim();
+  if (!email && !token) return 'off';
+  if (!email || !token || !store) return 'skipped';
+  let wrote = false;
+  await blob.update(credsKey, (cur) => {
+    if (cur) return undefined;
+    wrote = true;
+    return { domain, email, token, savedAt: Date.now() };
+  });
+  return wrote ? 'seeded' : 'kept';
 }

@@ -3,7 +3,7 @@ include:
     ref: 'feature/cai-chart-persistence'
     file: 'pipeline-templates/gitlab-ci-frontend-template.yml'
 
-# Three Helm releases of the shared cai chart (>= 0.7.2) per environment:
+# Three Helm releases of the shared cai chart (>= 0.7.4) per environment:
 #   jirapulse         frontend (static nginx)      host /       values deploy/helm/values*.yaml
 #   jirapulsebackend  backend (Node relay)         host /api    values deploy/helm/backend/
 #   jirapulsevalkey   shared store (Valkey, PVC)   no ingress   values deploy/helm/valkey/
@@ -18,7 +18,7 @@ variables:
   HELM_VALUES_FILE: "deploy/helm/values.yaml"
   HELM_VALUES_FILE_TEST: "deploy/helm/values-test.yaml"
   HELM_VALUES_FILE_PRODUCTION: "deploy/helm/values-production.yaml"
-  CAI_CHART_VERSION: "0.7.2"
+  CAI_CHART_VERSION: "0.7.4"
   # Vault → Kubernetes Secret (JP_VALKEY_PASSWORD, SMTP_*, EMAIL_FROM,
   # JP_SEED_ADMIN_TOKEN). The Vault entries must exist before the first deploy.
   VAULT_ENV_K8S_SECRET: "jirapulse-env"
@@ -60,7 +60,8 @@ deploy_backend_production:
   HELM_IMAGE_REPOSITORY: "public.ecr.aws/valkey/valkey"
   HELM_IMAGE_TAG: "8.1-alpine"
   HELM_VALUES_FILE: "deploy/helm/valkey/values.yaml"
-  HELM_VALUES_FILE_TEST: ""
+  # test: emptyDir until the test cluster has persistent storage; production: PVC (values.yaml)
+  HELM_VALUES_FILE_TEST: "deploy/helm/valkey/values-test.yaml"
   HELM_VALUES_FILE_PRODUCTION: ""
 
 deploy_valkey_test:

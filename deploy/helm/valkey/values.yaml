@@ -1,4 +1,4 @@
-# JiraPulse shared store: a dedicated Valkey on the shared "cai" chart (>= 0.7.2).
+# JiraPulse shared store: a dedicated Valkey on the shared "cai" chart (>= 0.7.4).
 # Helm release "jirapulsevalkey" → Service "jirapulsevalkey-cai:6379",
 # deployed by the (manual) deploy_valkey_* jobs in .gitlab-ci.yml BEFORE the
 # first backend deploy.
@@ -61,18 +61,21 @@ args:
       --save "3600 1 300 100 60 10000" \
       --maxmemory 256mb --maxmemory-policy noeviction
 
-# readiness: authenticated PING (VALKEYCLI_AUTH keeps the password off argv)
+# readiness: authenticated PING (REDISCLI_AUTH keeps the password off argv)
 readinessProbe:
   exec:
-    command: ["sh", "-c", "VALKEYCLI_AUTH=\"$VALKEY_PASSWORD\" REDISCLI_AUTH=\"$VALKEY_PASSWORD\" valkey-cli -p 6379 ping | grep -q PONG"]
+    command: ["sh", "-c", "REDISCLI_AUTH=\"$VALKEY_PASSWORD\" valkey-cli -p 6379 ping | grep -q PONG"]
   initialDelaySeconds: 3
   periodSeconds: 5
   timeoutSeconds: 3
+# exec (not tcpSocket): independent of the NetworkPolicy and of the CNI's
+# handling of kubelet traffic; LOADING (AOF replay after restart) counts as alive
 livenessProbe:
-  tcpSocket:
-    port: valkey
+  exec:
+    command: ["sh", "-c", "REDISCLI_AUTH=\"$VALKEY_PASSWORD\" valkey-cli -p 6379 ping | grep -qE 'PONG|LOADING'"]
   initialDelaySeconds: 15
   periodSeconds: 20
+  timeoutSeconds: 5
 terminationGracePeriodSeconds: 30
 
 resources:
@@ -105,7 +108,7 @@ persistence:
   storageClass: local-path
   accessModes:
     - ReadWriteOnce
-  size: 2Gi
+  size: 10Gi
   mountPath: /data
   # app container only starts if /data is a real, writable mount
   volumeCheck:
@@ -117,3 +120,20 @@ persistence:
     resources:
       requests: {cpu: 10m, memory: 16Mi}
       limits: {memory: 32Mi}
+
+# Only the backend pods may reach Valkey (TCP 6379); Valkey itself makes no
+# outbound connections (Egress listed with no rules = deny all). Probes are
+# exec/tcp from the kubelet and are not affected. The instance label is the
+# backend's Helm release name ("jirapulse-backend" sanitized by the template).
+networkPolicy:
+  enabled: false
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: jirapulsebackend
+      ports:
+        - protocol: TCP
+          port: 6379
+  egress: []

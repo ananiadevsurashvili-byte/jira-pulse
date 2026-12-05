@@ -1207,6 +1207,33 @@ async function testNodeContainer() {
     await Promise.all(Array.from({ length: 40 }, () => bl.blob.update('ctr', (c: any) => (Number(c) || 0) + 1)));
     assert.equal(await bl.blob.getJSON('ctr'), 40, 'file store: 40 parallel updates, none lost');
 
+    /* Vault bootstrap: admin token + Jira creds are set-if-absent */
+    console.log('  · bootstrap — JP_SEED_* written once, never clobber admin changes');
+    const envKeys = ['JP_SEED_ADMIN_TOKEN', 'JP_SEED_JIRA_EMAIL', 'JP_SEED_JIRA_TOKEN', 'JP_SEED_JIRA_DOMAIN'];
+    const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of envKeys) delete process.env[k];
+      assert.equal(await bl.seedJiraCreds('seed_creds'), 'off', 'no seed env → off');
+      process.env.JP_SEED_JIRA_EMAIL = 'ro@caucasusauto.com';
+      assert.equal(await bl.seedJiraCreds('seed_creds'), 'skipped', 'email without token → skipped');
+      assert.equal(await bl.blob.getJSON('seed_creds'), null, 'incomplete seed writes nothing');
+      process.env.JP_SEED_JIRA_TOKEN = 'tok-1';
+      assert.equal(await bl.seedJiraCreds('seed_creds'), 'seeded');
+      const c = await bl.blob.getJSON('seed_creds');
+      assert.equal(c.domain, 'caucasusauto.atlassian.net', 'default Jira domain');
+      assert.equal(c.email, 'ro@caucasusauto.com'); assert.equal(c.token, 'tok-1');
+      process.env.JP_SEED_JIRA_TOKEN = 'tok-2';
+      assert.equal(await bl.seedJiraCreds('seed_creds'), 'kept', 'second boot keeps stored creds');
+      assert.equal((await bl.blob.getJSON('seed_creds')).token, 'tok-1', 'admin-set/stored creds never clobbered');
+      process.env.JP_SEED_ADMIN_TOKEN = 'adm-1';
+      await bl.seedAdminToken('seed_admin');
+      process.env.JP_SEED_ADMIN_TOKEN = 'adm-2';
+      await bl.seedAdminToken('seed_admin');
+      assert.equal(await bl.blob.getJSON('seed_admin'), 'adm-1', 'admin token seeded once (rotations survive restarts)');
+    } finally {
+      for (const k of envKeys) { if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k]; }
+    }
+
     /* email: no Gmail-REST config and no SMTP env → recorded failure, and NO
        third-party fallback call of any kind */
     console.log('  · email — org mailbox unconfigured → recorded failure, no outbound fallback');
