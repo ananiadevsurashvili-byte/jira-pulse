@@ -1,7 +1,7 @@
-/* ── Gmail REST sender (shared by both hosts) ───────────────────────────
+/* ── Gmail REST sender (org mailbox, HTTP) ───────────────────────────
    Sends through the org's own Google Workspace mailbox via Google's
    official Gmail API — HTTP-only, so it works everywhere the relay runs
-   (Val Town fetch sandbox AND Cloudflare Workers). Emails arrive from the
+   (no SMTP egress needed). Emails arrive from the
    org address (e.g. notification@caucasusauto.com) exactly like the SMTP
    submission path, with Google Workspace DKIM signing.
 

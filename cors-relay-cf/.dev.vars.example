@@ -1,5 +1,0 @@
-# Local development secrets for `wrangler dev` — copy this file to `.dev.vars`
-# (the real `.dev.vars` is git-ignored and must never be committed).
-SMTP_USER=notification@caucasusauto.com
-SMTP_PASS=your-gmail-app-password-here
-EMAIL_FROM=notification@caucasusauto.com

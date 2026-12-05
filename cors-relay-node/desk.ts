@@ -1,7 +1,7 @@
 /**
  * JiraPulse relay — desk family: ?cmd=desk, ?cmd=deskAttach, ?cmd=deskSla.
- * Split out of main.tsx (relay-source.ts) to stay under Val Town's
- * 80,000-character per-file limit. Shared blob keys + json() come from
+ * Split out of main.tsx (relay-source.ts) (historical: kept under a
+ * 80,000-character per-file limit). Shared store keys + json() come from
  * ./shared.ts.
  */
 import { blob } from "./blob.ts";

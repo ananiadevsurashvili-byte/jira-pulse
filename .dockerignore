@@ -1,8 +1,14 @@
 **
-!Dockerfile
 !.dockerignore
 !docker/
 !docker/nginx.conf
+!docker/frontend/
+!docker/frontend/Dockerfile
+!docker/backend/
+!docker/backend/Dockerfile
+# backend sources (Node, zero npm deps)
+!cors-relay-node/
+!cors-relay-node/*.ts
 !index.html
 !app.js
 !styles.css

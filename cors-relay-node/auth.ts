@@ -9,10 +9,17 @@
  *   - Email codes: the relay generates a RANDOM one-time code (never a
  *     deterministic hash the page bundle could compute), stores only its
  *     SHA-256 hash with a 10-minute expiry and an attempt cap, and emails it
- *     server-side through FormSubmit. The code never passes through the
- *     browser that requested it.
- *   - Sessions: opaque 256-bit tokens stored as SHA-256 hashes in blob
- *     storage. Data endpoints accept them via the `x-jp-session` header.
+ *     server-side from the org mailbox (email.ts: Gmail REST or SMTP). The
+ *     code never passes through the browser that requested it.
+ *   - Sessions: opaque 256-bit tokens stored as SHA-256 hashes in the shared
+ *     store. Data endpoints accept them via the `x-jp-session` header.
+ *
+ * Multi-replica safety (k8s migration): every read-modify-write of the
+ * session map and the email-code map goes through blob.update() — an atomic
+ * compare-and-set on the shared Valkey store. Concurrent requests on any
+ * replica can no longer lose a freshly minted session, resurrect a revoked
+ * one (sliding refresh racing a sign-out), reuse a single-use code, or slip
+ * past the attempt cap with parallel guesses.
  *
  * Enforcement is flag-gated (`?cmd=auth:enforce`, admin token; blob-backed).
  * Flag OFF (default): legacy clients (no session logic) keep working — the
@@ -97,6 +104,48 @@ export async function sessionsEnforced(): Promise<boolean> {
 export async function setEnforceFlag(on: boolean): Promise<void> {
   await blob.setJSON(ENFORCE_KEY, { on: !!on, ts: Date.now() });
   _enforceCache = { state: on ? 'on' : 'off', freshUntil: 0 };
+  /* other replicas drop their cached policy on their next request */
+  await bumpConfigEpoch();
+}
+
+/* ── cross-replica cache coherence (k8s migration) ─────────────────────
+   Several modules keep short-lived in-memory copies of shared config (the
+   enforcement policy, the published-project allowlist, the desk allowlist).
+   With more than one replica, a change handled by replica A must reach the
+   caches of replica B immediately — otherwise B could keep serving
+   unpublished projects or ignore a freshly enabled enforcement. Every
+   config write bumps a shared epoch counter; each request compares it with
+   the epoch this process last saw and drops ALL config caches on a change
+   (or when the epoch cannot be read — fail closed). */
+export const CONFIG_EPOCH_KEY = 'jirapulse_config_epoch_v1';
+const _epochInvalidators: Array<() => void> = [];
+let _epochSeen: number | null = null;
+
+export function onConfigEpochChange(fn: () => void): void {
+  _epochInvalidators.push(fn);
+}
+
+function invalidateConfigCaches(): void {
+  _enforceCache = { state: 'off', freshUntil: 0 };
+  for (const fn of _epochInvalidators) { try { fn(); } catch { /* keep going */ } }
+}
+
+export async function syncConfigEpoch(): Promise<void> {
+  let epoch: number | null;
+  try { epoch = Number((await blob.getJSON(CONFIG_EPOCH_KEY)) || 0); } catch { epoch = null; }
+  if (epoch === null || epoch !== _epochSeen) {
+    invalidateConfigCaches();
+    _epochSeen = epoch;
+  }
+}
+
+export async function bumpConfigEpoch(): Promise<void> {
+  try {
+    const n = await blob.incr(CONFIG_EPOCH_KEY);
+    /* this replica already applied its own change; only skip the local
+       invalidation when no other replica bumped in between */
+    if (_epochSeen !== null && n === _epochSeen + 1) _epochSeen = n;
+  } catch { _epochSeen = null; }
 }
 
 /* Force the next policy read to hit the blob (used after out-of-band flag
@@ -222,10 +271,12 @@ export async function mintSession(email: string, provider: 'google' | 'email'): 
     exp: now + SESSION_TTL_MS,
   };
   const hash = await sha256Hex(token);
-  const map = ((await blob.getJSON(SESSIONS_KEY)) || {}) as SessionsMap;
-  map[hash] = rec;
-  pruneSessions(map);
-  await blob.setJSON(SESSIONS_KEY, map);
+  await blob.update(SESSIONS_KEY, (cur: SessionsMap | null) => {
+    const map = (cur || {}) as SessionsMap;
+    map[hash] = rec;
+    pruneSessions(map);
+    return map;
+  });
   return token;
 }
 
@@ -242,13 +293,35 @@ export async function authSession(request: Request): Promise<SessionRec | null> 
   const rec = map[hash];
   if (!rec) return null;
   const now = Date.now();
-  if (Number(rec.exp) <= now) { delete map[hash]; await blob.setJSON(SESSIONS_KEY, map).catch(() => {}); return null; }
+  if (Number(rec.exp) <= now) {
+    /* drop it only if it is STILL the expired record (atomic) */
+    await blob.update(SESSIONS_KEY, (cur: SessionsMap | null) => {
+      if (!cur || !cur[hash] || Number(cur[hash].exp) > Date.now()) return undefined;
+      delete cur[hash];
+      return cur;
+    }).catch(() => { /* best-effort cleanup */ });
+    return null;
+  }
   if (now - Number(rec.lastSeen) > SESSION_EXTEND_GAP_MS) {
-    rec.lastSeen = now;
-    rec.exp = Math.min(Number(rec.iat) + SESSION_MAX_AGE_MS, now + SESSION_TTL_MS);
-    map[hash] = rec;
-    pruneSessions(map);
-    await blob.setJSON(SESSIONS_KEY, map).catch(() => { /* best-effort */ });
+    /* sliding refresh applied atomically to the CURRENT record: a session
+       revoked (signed out) since our read stays revoked — never resurrected */
+    let live: SessionRec | null = null;
+    try {
+      await blob.update(SESSIONS_KEY, (cur: SessionsMap | null) => {
+        live = null;
+        const r = cur && cur[hash];
+        if (!r || Number(r.exp) <= Date.now()) return undefined;
+        r.lastSeen = now;
+        r.exp = Math.min(Number(r.iat) + SESSION_MAX_AGE_MS, now + SESSION_TTL_MS);
+        cur![hash] = r;
+        pruneSessions(cur!);
+        live = r;
+        return cur;
+      });
+    } catch {
+      return rec;   /* refresh is best-effort; the record was valid at read time */
+    }
+    return live;
   }
   return rec;
 }
@@ -272,11 +345,17 @@ export async function dropSession(request: Request): Promise<boolean> {
   const token = (request.headers.get('x-jp-session') || '').trim();
   if (!token) return false;
   const hash = await sha256Hex(token);
+  let dropped = false;
   try {
-    const map = ((await blob.getJSON(SESSIONS_KEY)) || {}) as SessionsMap;
-    if (map[hash]) { delete map[hash]; await blob.setJSON(SESSIONS_KEY, map); return true; }
-  } catch { /* ignore */ }
-  return false;
+    await blob.update(SESSIONS_KEY, (cur: SessionsMap | null) => {
+      dropped = false;
+      if (!cur || !cur[hash]) return undefined;
+      delete cur[hash];
+      dropped = true;
+      return cur;
+    });
+  } catch { return false; }
+  return dropped;
 }
 
 /* ── the anonymous data-endpoint gate ──────────────────────────────────
@@ -317,35 +396,29 @@ function pruneEmailCodes(map: EmailCodesMap): void {
    wins, so a late completion can never overwrite a newer recorded state). */
 async function markDelivery(key: string, delivery: string, gen?: string): Promise<void> {
   try {
-    const map = ((await blob.getJSON(EMAIL_CODES_KEY)) || {}) as EmailCodesMap;
-    const rec = map[key];
-    if (!rec) return;
-    if (gen !== undefined && rec.gen !== gen) return;
-    if (rec.delivery && rec.delivery !== 'pending') return;
-    rec.delivery = delivery;
-    await blob.setJSON(EMAIL_CODES_KEY, map);
+    await blob.update(EMAIL_CODES_KEY, (map: EmailCodesMap | null) => {
+      const rec = map && map[key];
+      if (!rec) return undefined;
+      if (gen !== undefined && rec.gen !== gen) return undefined;
+      if (rec.delivery && rec.delivery !== 'pending') return undefined;
+      rec.delivery = delivery;
+      return map;
+    });
   } catch { /* diagnostics only — never fatal */ }
 }
 
 /* Deliver the code email in the background. NEVER awaited by the request
-   path: FormSubmit accepts the submission within seconds (verified live on
-   20 Nov — even aborted fetches were delivered), but its HTTP response can
-   take 40s+ from datacenter egress, which would hang the sign-in UX. The
-   result is recorded on the code record for diagnostics. */
-/* Bounded delivery (30 Nov review M3): the background mailer must reach a
-   recorded failure even when the mail service NEVER resolves — a pending
-   delivery may not hang forever. Same documented Val Town exception as
-   before: no AbortSignal (a signal-carrying fetch to formsubmit.co never
-   completes on this runtime — verified live 20 Nov), so a timer races the
-   delivery instead. Tests override the deadline via __jpEmailTimeoutMs
+   path, so a slow mail server cannot hang the sign-in UX. The result is
+   recorded on the code record for diagnostics.
+   Bounded delivery (30 Nov review M3): the background mailer must reach a
+   recorded failure even when the mail service NEVER answers. ONE overall
+   deadline covers the whole send; tests override it via __jpEmailTimeoutMs
    (read at call time so a test hook set after module load still applies). */
 function emailDeliveryTimeoutMs(): number {
   return (globalThis as any).__jpEmailTimeoutMs || 90_000;
 }
 
-/* ONE overall deadline (30 Nov follow-up): the timer covers headers AND
-   body parsing together — two separate races could add up past the budget.
-   The timer is cancelled as soon as the race settles, so a successful send
+/* The timer is cancelled as soon as the race settles, so a successful send
    leaves no outstanding deadline timer behind. */
 function raceDeadline<T>(p: Promise<T>, ms: number, what: string): { result: Promise<T> } {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -370,62 +443,14 @@ async function deliverEmailCode(email: string, code: string, subject: string, ge
     'It expires in 10 minutes. Enter it on the JiraPulse page you opened.\n\n' +
     'If you did not request this, ignore this email.';
   try {
-    /* ONE overall budget (30 Nov follow-up): ALL delivery stages share a
-       single deadline — each stage only gets the time the previous ones
-       left unspent, so the total can never exceed the configured budget. */
-    const budgetMs = emailDeliveryTimeoutMs();
-    const deadlineAt = Date.now() + budgetMs;
-
-    /* ── Stage 1 (30 Nov round 3): Val Town PLATFORM email ──
-       FormSubmit degraded badly for datacenter sources (verified live:
-       submissions from Val Town never completed — delivery stuck 'pending'
-       — while the same payload from a residential IP worked; earlier the
-       JSON/table path delivered EMPTY bodies). std/email is the platform's
-       own fast, key-less transport and needs no third-party bot checks. */
-    try {
-      await raceDeadline(sendPlatformEmail({
-        to: email,
-        subject,
-        text: body,
-      }), Math.max(1, deadlineAt - Date.now()), 'platform email').result;
-      await markDelivery(email, 'sent', gen);
-      return;
-    } catch {
-      /* platform email rejected or hung — fall through to the FormSubmit
-         fallback with whatever budget remains */
-    }
-
-    /* ── Stage 2 (fallback): FormSubmit with the REMAINING shared budget ── */
-    const resp = await raceDeadline(fetch('https://formsubmit.co/ajax/' + encodeURIComponent(email), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Accept': 'application/json',
-        /* FormSubmit's bot check treats a request with no Origin/Referer as
-           "a local HTML file" and rejects/hangs it — present a browser-like
-           site origin so server-side delivery is accepted. */
-        'Origin': 'https://ananiadevsurashvili-byte.github.io',
-        'Referer': 'https://ananiadevsurashvili-byte.github.io/jira-pulse/',
-      },
-      body: new URLSearchParams({
-        /* Classic urlencoded form fields (30 Nov round 3): FormSubmit's
-           JSON/table rendering currently delivers EMPTY bodies (verified
-           live — the code text was stripped), while the classic form
-           encoding delivers the fields verbatim. The email field is in the
-           URL; the fields below carry subject + body. */
-        _subject: subject,
-        message: body,
-        _captcha: 'false',
-      }).toString(),
-    }), Math.max(1, deadlineAt - Date.now()), 'email delivery').result;
-    const data = await raceDeadline(resp.json().catch(() => ({})), Math.max(1, deadlineAt - Date.now()), 'email delivery read').result;
-    /* FormSubmit returns `success` as a STRING ("true"/"false"), not a
-       boolean — accept both spellings or real rejections look like success. */
-    const okFlag = !!data && (data.success === true || String(data.success).toLowerCase() === 'true');
-    if (!resp.ok || !okFlag) {
-      const reason = String((data && (data.message || data.error)) || ('HTTP ' + resp.status));
-      throw new Error(reason);
-    }
+    /* org mailbox only (email.ts: Gmail REST when configured, else SMTP
+       submission). No third-party fallback: a failure is recorded and the
+       user simply requests a new code. */
+    await raceDeadline(sendPlatformEmail({
+      to: email,
+      subject,
+      text: body,
+    }), emailDeliveryTimeoutMs(), 'email delivery').result;
     await markDelivery(email, 'sent', gen);
   } catch (e) {
     await markDelivery(email, 'failed: ' + String((e as Error)?.message || e), gen);
@@ -437,12 +462,7 @@ async function deliverEmailCode(email: string, code: string, subject: string, ge
    happens asynchronously (see deliverEmailCode). */
 export async function startEmailCode(email: string, subject: string): Promise<void> {
   const key = String(email).toLowerCase().trim();
-  const map = ((await blob.getJSON(EMAIL_CODES_KEY)) || {}) as EmailCodesMap;
-  const prev = map[key];
   const now = Date.now();
-  if (prev && now - Number(prev.sentAt) < EMAIL_CODE_COOLDOWN_MS) {
-    throw new Error('code already sent — wait a minute and check your inbox');
-  }
   const code = randomCode();
   /* gen identifies THIS delivery attempt: only its own background mailer
      may write a delivery state onto this record (a hung previous attempt
@@ -456,9 +476,18 @@ export async function startEmailCode(email: string, subject: string): Promise<vo
     delivery: 'pending',
     gen,
   };
-  map[key] = rec;
-  pruneEmailCodes(map);
-  await blob.setJSON(EMAIL_CODES_KEY, map);
+  /* cooldown check + insert in ONE atomic step: parallel requests on any
+     replica cannot both pass the cooldown and send two codes */
+  await blob.update(EMAIL_CODES_KEY, (cur: EmailCodesMap | null) => {
+    const map = (cur || {}) as EmailCodesMap;
+    const prev = map[key];
+    if (prev && Date.now() - Number(prev.sentAt) < EMAIL_CODE_COOLDOWN_MS) {
+      throw new Error('code already sent — wait a minute and check your inbox');
+    }
+    map[key] = rec;
+    pruneEmailCodes(map);
+    return map;
+  });
   void deliverEmailCode(key, code, subject, gen);
 }
 
@@ -466,21 +495,27 @@ export async function startEmailCode(email: string, subject: string): Promise<vo
    attempt counter (persisted); exceeding the cap burns the code. */
 export async function verifyEmailCode(email: string, code: string): Promise<boolean> {
   const key = String(email).toLowerCase().trim();
-  const map = ((await blob.getJSON(EMAIL_CODES_KEY)) || {}) as EmailCodesMap;
-  const rec = map[key];
-  const now = Date.now();
-  if (!rec || Number(rec.exp) <= now) return false;
-  if (Number(rec.attempts) >= EMAIL_CODE_MAX_ATTEMPTS) return false;
   const hash = await sha256Hex(key + '|' + String(code || '').trim());
-  if (hash !== rec.hash) {
-    rec.attempts = Number(rec.attempts) + 1;
-    map[key] = rec;
-    await blob.setJSON(EMAIL_CODES_KEY, map);
-    return false;
-  }
-  delete map[key];
-  await blob.setJSON(EMAIL_CODES_KEY, map).catch(() => { /* best-effort */ });
-  return true;
+  /* check + consume/count in ONE atomic step (fail closed: a storage error
+     throws → the request fails, never "verified but not consumed"). Parallel
+     verifications of the same code: exactly one wins; parallel wrong guesses
+     are all counted against the cap. */
+  let ok = false;
+  await blob.update(EMAIL_CODES_KEY, (map: EmailCodesMap | null) => {
+    ok = false;
+    const rec = map && map[key];
+    if (!rec || Number(rec.exp) <= Date.now()) return undefined;
+    if (Number(rec.attempts) >= EMAIL_CODE_MAX_ATTEMPTS) return undefined;
+    if (hash !== rec.hash) {
+      rec.attempts = Number(rec.attempts) + 1;
+      map![key] = rec;
+      return map;
+    }
+    delete map![key];
+    ok = true;
+    return map;
+  });
+  return ok;
 }
 
 /* ── public payload shape for the client ─────────────────────────────── */

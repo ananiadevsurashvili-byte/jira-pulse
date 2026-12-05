@@ -1,10 +1,10 @@
 /**
  * JiraPulse relay — shared constants & helpers (imported by main.tsx + desk.ts).
- * Split out of the original single-file source to stay under Val Town's
- * 80,000-character per-file limit.
+ * Split out of the original single-file source (historical: kept under a
+ * 80,000-character per-file limit).
  */
 
-/* blob keys (Val Town blobs are account-scoped, so prefix for safety).
+/* store keys (prefixed: the store may be shared).
    CREDS_KEY: the stored read-only Jira credentials (set via ?cmd=creds:set). */
 export const CREDS_KEY = "jirapulse_creds_v1";
 

@@ -24,7 +24,7 @@ const LS_LAST_BOARD = 'jp_last_board_v1';
    Authorization header) leaves our control. A relay configured in Settings
    (your own deployment) is always tried first; the direct call stays last
    as a future-proof escape hatch for hosts that proxy /rest/* server-side. */
-const OWN_RELAY = 'https://gensweaty--65df49bca6d911f19f231607ee4eb77e.web.val.run/?url=';
+const OWN_RELAY = '/api/?url=';   /* same-origin backend (k8s ingress /api/) */
 const RELAYS = [
   /* { key, build, keyless } — only our own hosted relay is built in */
   { key: 'own', build: (url) => OWN_RELAY + encodeURIComponent(url), keyless: true },
@@ -1573,7 +1573,7 @@ function publicRootPath() {
    stored: every view fetches live Jira numbers via ?cmd=board. "Republish"
    therefore only carries configuration changes (chart types, board show/
    hide) — numbers are always real-time by design. */
-const PUB_RELAY = 'https://gensweaty--65df49bca6d911f19f231607ee4eb77e.web.val.run/';
+const PUB_RELAY = '/api/';   /* backend: same-origin k8s ingress route (separate Deployment) */
 /* The publish-admin secret is NEVER bundled: a token hardcoded in this public
    file would let anyone rewrite the published config or swap the relay's
    stored Jira creds. The admin pastes it once in the Publish dialog and it

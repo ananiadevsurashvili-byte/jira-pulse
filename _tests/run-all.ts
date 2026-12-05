@@ -21,11 +21,18 @@
  *                  cleanup on success, and a late completion never
  *                  overwrites a newer delivery state (attempt gen token).
  *
- * Run:  node _tests/run-all.ts
+ *  12. k8s     — multi-replica safety: atomic store updates (no lost session,
+ *                  no resurrected session, single-use codes, exact attempt
+ *                  cap, exact global rate limit) and cross-replica config
+ *                  cache invalidation (config epoch).
+ *
+ * Run:  node _tests/run-all.ts        (Node >= 23.6; zero npm deps)
+ *       JP_TEST_VALKEY_URL=redis://127.0.0.1:6379/15 node _tests/run-all.ts
+ *       additionally runs the store contract against a REAL Valkey.
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, copyFileSync, writeFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -52,7 +59,7 @@ const CREDS_KEY = R.CREDS_KEY as string;
 const PUB_KEY = R.PUB_KEY as string;
 const BOARD_CACHE_KEY = 'jirapulse_board_cache_v2';
 const JIRA = 'https://test.atlassian.net';
-const RELAY = 'https://gensweaty--65df49bca6d911f19f231607ee4eb77e.web.val.run/';
+const RELAY = 'https://jirapulse-test.caucasusauto.com/api/';
 const ADMIN_EMAIL = 'anania.devsurashvili@caucasusauto.com';
 const VIEWER_EMAIL = 'viewer@caucasusauto.com';
 
@@ -78,6 +85,8 @@ function handlerUrl(qs: string, init?: RequestInit): Promise<Response> {
 }
 function resetState() {
   blobMock.store.clear();
+  blobMock.windows.clear();
+  upstream.platformEmails.length = 0;
   R.rateBuckets.clear();
   upstream.clearCalls();
   (R as any)._pubProjectsCache.set = new Set(R.DESK_PROJECTS);
@@ -91,10 +100,10 @@ function resetState() {
 }
 async function setEnforced(on: boolean) { await R.setEnforceFlag(on); }
 
-/* Code delivery is fire-and-forget in the relay (FormSubmit's HTTP response
-   is slow from datacenter egress) — give the background task its ticks. */
-async function waitForFormSubmit(count: number) {
-  for (let i = 0; i < 100 && upstream.formSubmits.length < count; i++) {
+/* Code delivery is fire-and-forget in the relay (a slow mail server must
+   never hang the sign-in UX) — give the background task its ticks. */
+async function waitForMail(count: number) {
+  for (let i = 0; i < 100 && upstream.platformEmails.length < count; i++) {
     await new Promise((r) => setTimeout(r, 20));
   }
 }
@@ -332,7 +341,7 @@ async function testPhase2() {
   const whoBad = await handlerUrl('?cmd=auth:whoami', { headers: { 'x-jp-session': 'AAAA_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } });
   assert.equal(whoBad.status, 401);
 
-  /* 4d. random email code: generated server-side, delivered via FormSubmit,
+  /* 4d. random email code: generated server-side, delivered by the org mailer,
          verified only relay-side; deterministic offline computation is gone */
   resetState(); seedStandardWorld();
   const send = await handlerUrl('?cmd=auth:email-start', {
@@ -340,11 +349,10 @@ async function testPhase2() {
     body: JSON.stringify({ email: VIEWER_EMAIL }),
   });
   assert.equal(send.status, 200, 'email-start must succeed (got ' + send.status + ')');
-  await waitForFormSubmit(1);
-  assert.equal(upstream.formSubmits.length, 1, 'the code must be emailed SERVER-side (FormSubmit)');
-  assert.ok(upstream.formSubmits[0].origin && upstream.formSubmits[0].referer,
-    'the FormSubmit call must carry Origin/Referer — their bot check rejects bare server calls (success:"false", HTTP 200)');
-  const msg = String(upstream.formSubmits[0].payload.message || '');
+  await waitForMail(1);
+  assert.equal(upstream.platformEmails.length, 1, 'the code must be emailed SERVER-side (org mailbox)');
+  assert.equal(upstream.platformEmails[0].to, VIEWER_EMAIL, 'the code goes to the requesting address');
+  const msg = String(upstream.platformEmails[0].text || '');
   const m = msg.match(/\b(\d{6})\b/);
   assert.ok(m, 'the emailed message must contain the 6-digit code');
   const code = m![1];
@@ -375,9 +383,9 @@ async function testPhase2() {
     body: JSON.stringify({ email: 'second@caucasusauto.com' }),
   });
   assert.equal(send2.status, 200);
-  await waitForFormSubmit(2);
-  assert.equal(upstream.formSubmits.length, 2, 'the second code must also be emailed SERVER-side');
-  const code2 = String(upstream.formSubmits[upstream.formSubmits.length - 1].payload.message).match(/\b(\d{6})\b/)![1];
+  await waitForMail(2);
+  assert.equal(upstream.platformEmails.length, 2, 'the second code must also be emailed SERVER-side');
+  const code2 = String(upstream.platformEmails[upstream.platformEmails.length - 1].text).match(/\b(\d{6})\b/)![1];
   const ok = await handlerUrl('?cmd=auth:email-verify', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: 'second@caucasusauto.com', code: code2 }),
@@ -550,28 +558,23 @@ async function testPhase4() {
   })), false, 'a different trusted IP keeps its own auth budget');
 
   /* 6b. upstream timeouts present on every direct fetch site */
-  const rs = readFileSync(join(ROOT, 'cors-relay', 'relay-source.ts'), 'utf8');
-  const dk = readFileSync(join(ROOT, 'cors-relay', 'desk.ts'), 'utf8');
-  const au = readFileSync(join(ROOT, 'cors-relay', 'auth.ts'), 'utf8');
+  const rs = readFileSync(join(ROOT, 'cors-relay-node', 'relay-source.ts'), 'utf8');
+  const dk = readFileSync(join(ROOT, 'cors-relay-node', 'desk.ts'), 'utf8');
+  const au = readFileSync(join(ROOT, 'cors-relay-node', 'auth.ts'), 'utf8');
   const fetchSites = (rs.match(/\bfetch\(/g) || []).length
     + (dk.match(/\bfetch\(/g) || []).length
     + (au.match(/\bfetch\(/g) || []).length;
   const timeouts = (rs.match(/AbortSignal\.timeout\(/g) || []).length
     + (dk.match(/AbortSignal\.timeout\(/g) || []).length
     + (au.match(/AbortSignal\.timeout\(/g) || []).length;
-  assert.ok(fetchSites >= 14, 'expected 14 upstream fetch sites, found ' + fetchSites);
-  /* Every fetch must carry AbortSignal.timeout, EXCEPT the FormSubmit call:
-     verified live on Val Town (20 Nov) that a signal-carrying fetch to
-     formsubmit.co never completes there — it uses a Promise.race guard
-     instead, which must stay documented in the source. */
-  assert.ok(timeouts >= fetchSites - 1, 'every upstream fetch must carry AbortSignal.timeout (fetches=' + fetchSites + ', timeouts=' + timeouts + ')');
-  assert.ok(/no AbortSignal \(a signal-carrying fetch/.test(au), 'the FormSubmit no-signal exception must stay documented in auth.ts');
-  /* M3: the background mailer must be bounded — the single overall-deadline
-     race guard (30 Nov follow-up round 2: ONE budget covers headers AND
-     body read; the withTimeout-per-stage pattern was replaced). */
-  assert.ok(/raceDeadline\(fetch\(/.test(au), 'the FormSubmit fetch must sit inside the single overall-deadline race guard');
+  assert.ok(fetchSites >= 13, 'expected 13 upstream fetch sites, found ' + fetchSites);
+  /* every upstream fetch carries AbortSignal.timeout (the third-party mail
+     fallback that needed a no-signal exception is gone) */
+  assert.ok(timeouts >= fetchSites, 'every upstream fetch must carry AbortSignal.timeout (fetches=' + fetchSites + ', timeouts=' + timeouts + ')');
+  assert.ok(!/formsubmit/i.test(au + rs + dk), 'no third-party mail fallback may remain in the backend');
+  /* M3: the background mailer must be bounded by ONE overall deadline */
+  assert.ok(/raceDeadline\(sendPlatformEmail\(/.test(au), 'the org-mailer send must sit inside the overall-deadline race guard');
   assert.ok(/emailDeliveryTimeoutMs\(\)/.test(au), 'the delivery deadline must be applied at call time');
-  assert.ok(/deadlineAt - Date\.now\(\)/.test(au), 'the body read must only receive the REMAINING shared budget');
 
   /* 6c. nginx security headers */
   const nginx = readFileSync(join(ROOT, 'docker', 'nginx.conf'), 'utf8');
@@ -733,7 +736,7 @@ async function test30Nov() {
   console.log('  · M3 — never-resolving mail service reaches a recorded failure');
   resetState(); seedStandardWorld();
   (globalThis as any).__jpEmailTimeoutMs = 250;
-  upstream.formSubmitHang.add('hang@caucasusauto.com');
+  upstream.mailHang.add('hang@caucasusauto.com');
   const m3send = await handlerUrl('?cmd=auth:email-start', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: 'hang@caucasusauto.com' }),
@@ -746,7 +749,7 @@ async function test30Nov() {
   assert.ok(String(m3rec.delivery).startsWith('failed:'),
     'the delivery must reach a RECORDED failure, got: ' + JSON.stringify(m3rec.delivery));
   assert.ok(/timed out/.test(String(m3rec.delivery)), 'the failure must be a timeout, got: ' + m3rec.delivery);
-  upstream.formSubmitHang.delete('hang@caucasusauto.com');
+  upstream.mailHang.delete('hang@caucasusauto.com');
   (globalThis as any).__jpEmailTimeoutMs = undefined;
 
   /* ── Runbook: auth:enforce accepts an admin SESSION or the shared secret ── */
@@ -814,22 +817,22 @@ async function test30NovRound2() {
   assert.equal(enforced.status, 401, 'an EXPLICIT {on:true} record denies anonymous reads');
   await R.setEnforceFlag(false);                             /* leave explicit OFF behind */
 
-  /* ── M3 r2a: ONE overall deadline — headers + body share the budget ── */
-  console.log('  · M3 r2a — a slow header stage leaves only the REMAINING budget for the body read');
+  /* ── M3 r2a: ONE overall deadline — a slow mailer cannot outlive it ── */
+  console.log('  · M3 r2a — a mailer slower than the overall budget records a timeout');
   resetState(); seedStandardWorld();
   (globalThis as any).__jpEmailTimeoutMs = 250;              /* overall budget 250ms */
-  upstream.formSubmitBodyHangAfter.set('slowhdr@caucasusauto.com', 150);
+  upstream.mailLate.set('slowhdr@caucasusauto.com', 1000);
   const r2a = await handlerUrl('?cmd=auth:email-start', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: 'slowhdr@caucasusauto.com' }),
   });
   assert.equal(r2a.status, 200, 'send-code answers fast (fire-and-forget)');
-  await new Promise((r) => setTimeout(r, 320));              /* new: ~250ms; old two-budget design: ~400ms */
+  await new Promise((r) => setTimeout(r, 400));
   const r2aRec = ((blobMock.store.get(R.EMAIL_CODES_KEY) || {}) as Record<string, any>)['slowhdr@caucasusauto.com'];
   assert.ok(r2aRec, 'the code record must exist');
-  assert.ok(String(r2aRec.delivery).startsWith('failed:') && /email delivery read timed out/.test(String(r2aRec.delivery)),
-    'the body read must fail on the SHARED remaining budget within one overall deadline, got: ' + JSON.stringify(r2aRec.delivery));
-  upstream.formSubmitBodyHangAfter.delete('slowhdr@caucasusauto.com');
+  assert.ok(String(r2aRec.delivery).startsWith('failed:') && /email delivery timed out/.test(String(r2aRec.delivery)),
+    'the send must fail on the overall deadline, got: ' + JSON.stringify(r2aRec.delivery));
+  upstream.mailLate.delete('slowhdr@caucasusauto.com');
 
   /* ── M3 r2b: successful sends leave NO outstanding deadline timers ── */
   console.log('  · M3 r2b — deadline timers are cancelled once the delivery settles');
@@ -848,7 +851,7 @@ async function test30NovRound2() {
       body: JSON.stringify({ email: 'timerchk@caucasusauto.com' }),
     });
     assert.equal(r2b.status, 200);
-    await waitForFormSubmit(1);
+    await waitForMail(1);
     await new Promise((r) => setTimeout(r, 150));            /* let the delivery chain + cleanup settle */
     const r2bRec = ((blobMock.store.get(R.EMAIL_CODES_KEY) || {}) as Record<string, any>)['timerchk@caucasusauto.com'];
     assert.equal(r2bRec.delivery, 'sent', 'the happy-path delivery must be recorded as sent');
@@ -862,7 +865,7 @@ async function test30NovRound2() {
   /* ── M3 r2c: a LATE completion must not overwrite a NEWER delivery state ── */
   console.log('  · M3 r2c — attempt-scoped writes: an old hung delivery cannot overwrite a newer request');
   (globalThis as any).__jpEmailTimeoutMs = 250;
-  upstream.formSubmitLate.set('late@caucasusauto.com', 1200);   /* attempt 1 resolves SUCCESS at ~1200ms */
+  upstream.mailLate.set('late@caucasusauto.com', 1200);   /* attempt 1 resolves SUCCESS at ~1200ms */
   const r2c = await handlerUrl('?cmd=auth:email-start', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: 'late@caucasusauto.com' }),
@@ -876,8 +879,8 @@ async function test30NovRound2() {
      Drop the late-entry first: attempt 2 must resolve IMMEDIATELY (its
      failure recorded long before attempt 1's late completion). */
   r2cRec1.sentAt = Date.now() - 120_000;
-  upstream.formSubmitLate.delete('late@caucasusauto.com');
-  upstream.formSubmitFail.add('late@caucasusauto.com');        /* attempt 2 fails fast */
+  upstream.mailLate.delete('late@caucasusauto.com');
+  upstream.mailFail.add('late@caucasusauto.com');        /* attempt 2 fails fast */
   const r2c2 = await handlerUrl('?cmd=auth:email-start', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: 'late@caucasusauto.com' }),
@@ -887,15 +890,15 @@ async function test30NovRound2() {
   const r2cRec2 = (blobMock.store.get(R.EMAIL_CODES_KEY) as Record<string, any>)['late@caucasusauto.com'];
   const gen2 = r2cRec2.gen;
   assert.ok(gen2 && gen2 !== r2cRec1.gen, 'the newer request must own the record (fresh gen token)');
-  assert.equal(r2cRec2.delivery, 'failed: simulated FormSubmit rejection',
+  assert.equal(r2cRec2.delivery, 'failed: simulated mail rejection',
     'attempt 2 must record its own terminal state');
-  upstream.formSubmitFail.delete('late@caucasusauto.com');
+  upstream.mailFail.delete('late@caucasusauto.com');
   await new Promise((r) => setTimeout(r, 900));                /* attempt 1 finally completes successfully (~1200ms) */
   const r2cFinal = (blobMock.store.get(R.EMAIL_CODES_KEY) as Record<string, any>)['late@caucasusauto.com'];
   assert.equal(r2cFinal.gen, gen2, 'the record must still belong to the newer request');
-  assert.equal(r2cFinal.delivery, 'failed: simulated FormSubmit rejection',
+  assert.equal(r2cFinal.delivery, 'failed: simulated mail rejection',
     'the OLD attempt\'s late success must NOT overwrite the newer delivery state, got: ' + JSON.stringify(r2cFinal.delivery));
-  upstream.formSubmitLate.delete('late@caucasusauto.com');
+  upstream.mailLate.delete('late@caucasusauto.com');
   (globalThis as any).__jpEmailTimeoutMs = undefined;
 }
 
@@ -1007,15 +1010,10 @@ async function test30NovRound3() {
   assert.equal(await junk(1), false, 'non-global scopes keep working without the RL blob');
   blobMock.failKeys.delete(R.RL_GLOBAL_KEY);
 
-  /* ── stage-1 platform email (Val Town std/email): fast primary carrier ──
-     Live 30 Nov: FormSubmit hung/emptied for datacenter sources. std/email
-     is the platform's own transport — success must mark delivery 'sent'
-     WITHOUT invoking the FormSubmit fallback. */
-  console.log('  · MEDIUM — platform email (stage 1) delivers fast; no fallback call');
+  /* ── org mailbox: the only carrier — success marks delivery 'sent' and
+     no other outbound call is made ── */
+  console.log('  · MEDIUM — org mailer delivers; no third-party call');
   resetState(); seedStandardWorld();
-  upstream.platformEmailOk.add('plat@caucasusauto.com');
-  upstream.formSubmits.length = 0;
-  upstream.platformEmails.length = 0;
   const platSend = await handlerUrl('?cmd=auth:email-start', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: 'plat@caucasusauto.com' }),
@@ -1031,12 +1029,12 @@ async function test30NovRound3() {
   assert.equal(upstream.platformEmails.length, 1, 'the platform mailer must have received the code');
   assert.ok(/\b\d{6}\b/.test(upstream.platformEmails[0].text), 'the platform email must contain the 6-digit code');
   assert.ok(/JiraPulse/.test(upstream.platformEmails[0].subject), 'the platform email must carry the JiraPulse subject');
-  assert.equal(upstream.formSubmits.length, 0, 'the FormSubmit fallback must NOT be used when the platform stage succeeds');
-  upstream.platformEmailOk.delete('plat@caucasusauto.com');
+  assert.ok(!upstream.calls.some((c) => !/atlassian\.net|googleapis\.com/.test(c.url)),
+    'no outbound call other than Jira/Google may happen on sign-in');
 
   /* ── deploy safety: every cross-module reference is imported ──
      The harness concatenates the four relay modules into ONE scope, which
-     MASKS missing imports. Val Town ships them as separate files, so a
+     MASKS missing imports. The container runs them as separate modules, so a
      reference to another module's export without an import only explodes
      at runtime (as sessionsEnforced did at line 795 the moment live
      enforcement was switched ON). */
@@ -1064,9 +1062,9 @@ async function test30NovRound3() {
     ['desk.ts', 'shared.ts'], ['desk.ts', 'blob.ts'],
   ];
   for (const [file, dep] of pairs) {
-    const rawSrc = readFileSync(join(ROOT, 'cors-relay', file), 'utf8');
+    const rawSrc = readFileSync(join(ROOT, 'cors-relay-node', file), 'utf8');
     const src = stripStrings(stripComments(rawSrc));
-    const depSrc = readFileSync(join(ROOT, 'cors-relay', dep), 'utf8');
+    const depSrc = readFileSync(join(ROOT, 'cors-relay-node', dep), 'utf8');
     const importBlock = (rawSrc.match(new RegExp('import\\s*\\{[^}]*\\}\\s*from\\s*["\']\\./' + dep.replace('.', '\\.') + '["\']')) || [''])[0];
     const local = new Set<string>();
     for (const m of src.matchAll(/^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/gm)) local.add(m[1]);
@@ -1082,7 +1080,7 @@ async function test30NovRound3() {
       const bare = src.replace(new RegExp('\\.\\s*' + name + '\\b', 'g'), '');
       if (!new RegExp('\\b' + name + '\\b').test(bare)) continue;   /* not referenced here */
       if (local.has(name)) continue;                               /* imported (or locally shadowed) */
-      assert.ok(false, file + ' references ' + dep + ' export "' + name + '" WITHOUT importing it — the mocked single-scope suite masks this; Val Town would return 500 on that path');
+      assert.ok(false, file + ' references ' + dep + ' export "' + name + '" WITHOUT importing it — the mocked single-scope suite masks this; the container would return 500 on that path');
     }
   }
 }
@@ -1093,7 +1091,7 @@ async function testOrgMail() {
 
   /* ── gmail-rest.ts unit test against a stubbed fetch ── */
   console.log('  · gmail-rest — token refresh, raw MIME send, per-isolate token cache');
-  const gm: any = await import(pathToFileURL(join(ROOT, 'cors-relay', 'gmail-rest.ts')).href);
+  const gm: any = await import(pathToFileURL(join(ROOT, 'cors-relay-node', 'gmail-rest.ts')).href);
   const realFetch = (globalThis as any).fetch;
   const tokenCalls: any[] = [];
   const sendCalls: any[] = [];
@@ -1161,22 +1159,27 @@ async function testOrgMail() {
   assert.equal(noAuth.status, 401, 'mail:status is admin-only');
 }
 
-/* ── k8s-container adapter: the whole backend runs as a Node server ──── */
+/* ── k8s backend: the relay runs as its own Node Deployment ──────────── */
 async function testNodeContainer() {
-  console.log('\n[11] k8s container — Node relay server: graph, val-free, real smoke, blob, email fallback');
+  console.log('\n[11] k8s backend — Node server: third-party-free, real smoke, store, email');
   const nodeDir = join(ROOT, 'cors-relay-node');
-  for (const f of ['shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'gmail-rest.ts']) {
-    copyFileSync(join(ROOT, 'cors-relay', f), join(nodeDir, f));
-  }
-  /* no Val Town may remain in code (comments aside) */
-  const valPat = /web\.val\.run|esm\.town/;
-  for (const f of ['blob.ts', 'email.ts', 'gmail-rest.ts', 'server.ts', 'shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts']) {
+  /* no Val Town / Cloudflare / FormSubmit may remain in code (comments aside) */
+  const banned = /web\.val\.run|esm\.town|formsubmit|workers\.dev|wrangler/i;
+  for (const f of ['blob.ts', 'valkey.ts', 'email.ts', 'gmail-rest.ts', 'server.ts', 'shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts']) {
     const src = readFileSync(join(nodeDir, f), 'utf8');
     const code = src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1 ');
-    assert.ok(!valPat.test(code), `${f} must not reference Val Town in code`);
+    assert.ok(!banned.test(code), `${f} must not reference Val Town / Cloudflare / FormSubmit in code`);
   }
+  assert.ok(!existsSync(join(ROOT, 'cors-relay')) && !existsSync(join(ROOT, 'cors-relay-cf')),
+    'the Val Town and Cloudflare relay copies are removed');
+  for (const p of ['app.js', 'logistics/app.js', 'fines/app.js', 'logistics/admin/admin-app.js', 'fines/admin/admin-app.js',
+    'csp/index.html', 'csp/admin/index.html', 'docker/nginx.conf']) {
+    const src = readFileSync(join(ROOT, p), 'utf8');
+    assert.ok(!/web\.val\.run/.test(src), p + ' must not reference the Val Town relay');
+  }
+  assert.ok(/const PUB_RELAY = '\/api\/';/.test(readFileSync(join(ROOT, 'app.js'), 'utf8')), 'app.js talks to the same-origin /api/ backend');
 
-  /* REAL runtime smoke — no mocks: fs-backed storage in a temp dir,
+  /* REAL runtime smoke — no mocks: fs-backed store in a temp dir,
      fresh state, enforcement absent → fail-closed ON */
   console.log('  · real smoke — ping/401/CORS through the actual handler (no mocks)');
   const tmp = mkdtempSync(join(tmpdir(), 'jp-node-data-'));
@@ -1188,32 +1191,30 @@ async function testNodeContainer() {
     assert.equal(ping.status, 200);
     assert.equal((await ping.json()).ok, true, 'ping ok');
     const boardAnon = await srv.relayFetch(new Request(base + '?cmd=board&bid=1&mode=light&domain=caucasusauto.atlassian.net'));
-    assert.equal(boardAnon.status, 401, 'fresh container must start fail-closed (enforced)');
+    assert.equal(boardAnon.status, 401, 'fresh backend must start fail-closed (enforced)');
     const pre = await srv.relayFetch(new Request(base, {
       method: 'OPTIONS',
       headers: { Origin: 'https://jirapulse-test.caucasusauto.com', 'Access-Control-Request-Method': 'POST' },
     }));
     assert.ok(!!pre.headers.get('access-control-allow-origin'), 'CORS preflight answered');
-    const blPath = join(nodeDir, 'blob.ts');
-    const bl: any = await import(pathToFileURL(blPath).href);
+    const bl: any = await import(pathToFileURL(join(nodeDir, 'blob.ts')).href);
     await bl.blob.setJSON('smoke_key', { a: 1, nested: { b: 'two' } });
-    const back = await bl.blob.getJSON('smoke_key');
-    assert.deepEqual(back, { a: 1, nested: { b: 'two' } }, 'blob round-trip');
+    assert.deepEqual(await bl.blob.getJSON('smoke_key'), { a: 1, nested: { b: 'two' } }, 'store round-trip');
     assert.equal(await bl.blob.getJSON('missing_key_xyz'), null, 'missing key → null');
     writeFileSync(join(tmp, 'missing_key_xyz.json'), 'not-json{{');
     assert.equal(await bl.blob.getJSON('missing_key_xyz'), null, 'malformed file → null');
+    /* file store update() is serialized per key inside the process */
+    await Promise.all(Array.from({ length: 40 }, () => bl.blob.update('ctr', (c: any) => (Number(c) || 0) + 1)));
+    assert.equal(await bl.blob.getJSON('ctr'), 40, 'file store: 40 parallel updates, none lost');
 
-    /* email fallback: no mail config, no SMTP env → FormSubmit Stage 2 */
-    console.log('  · email — Gmail-REST/SMTP unconfigured → FormSubmit fallback engages');
+    /* email: no Gmail-REST config and no SMTP env → recorded failure, and NO
+       third-party fallback call of any kind */
+    console.log('  · email — org mailbox unconfigured → recorded failure, no outbound fallback');
     const savedFetch = (globalThis as any).fetch;
-    const sends: any[] = [];
-    (globalThis as any).fetch = async (input: any, init?: any) => {
-      const url = String(typeof input === 'string' ? input : input.url);
-      if (url.startsWith('https://formsubmit.co/')) {
-        sends.push({ url, body: String(init?.body || '') });
-        return new Response(JSON.stringify({ success: true }), { status: 200 });
-      }
-      throw new Error('unexpected outbound fetch in node smoke: ' + url);
+    const outbound: string[] = [];
+    (globalThis as any).fetch = async (input: any) => {
+      outbound.push(String(typeof input === 'string' ? input : input.url));
+      throw new Error('unexpected outbound fetch');
     };
     const prevUser = process.env.SMTP_USER, prevPass = process.env.SMTP_PASS;
     delete process.env.SMTP_USER; delete process.env.SMTP_PASS;
@@ -1223,12 +1224,15 @@ async function testNodeContainer() {
         headers: { 'Content-Type': 'application/json', Origin: 'https://jirapulse-test.caucasusauto.com' },
         body: JSON.stringify({ email: 'viewer@caucasusauto.com' }),
       }));
-      assert.equal(start.status, 200, 'email-start accepted');
-      /* the mailer runs in the background — wait for the fallback call */
-      for (let i = 0; i < 100 && sends.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
-      assert.equal(sends.length, 1, 'exactly one FormSubmit fallback call');
-      assert.ok(sends[0].body.includes('Your+one-time+access+code') || sends[0].body.includes('one-time access code'),
-        'the fallback email carries the code text');
+      assert.equal(start.status, 200, 'email-start accepted (delivery is asynchronous)');
+      let rec: any = null;
+      for (let i = 0; i < 100; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+        rec = ((await bl.blob.getJSON('jirapulse_email_codes_v1')) || {})['viewer@caucasusauto.com'];
+        if (rec && rec.delivery !== 'pending') break;
+      }
+      assert.ok(rec && /^failed: SMTP not configured/.test(String(rec.delivery)), 'delivery recorded as failed, got ' + JSON.stringify(rec?.delivery));
+      assert.equal(outbound.length, 0, 'no outbound fallback call: ' + outbound.join(', '));
     } finally {
       (globalThis as any).fetch = savedFetch;
       if (prevUser !== undefined) process.env.SMTP_USER = prevUser;
@@ -1239,31 +1243,150 @@ async function testNodeContainer() {
   }
 }
 
-/* ── CF migration: the worker graph parses, links and stays in sync ────
-   The Cloudflare deployment (cors-relay-cf/) reuses the SAME four relay
-   modules; only the two platform adapters are host-specific. This test
-   copies the current sources over (the committed CF copies can never
-   drift from the source of truth), then imports the worker entry under
-   Node's TS stripping — proving the graph parses, links (all imports
-   resolve) and exposes the Workers fetch() entrypoint. */
-async function testCfGraph() {
-  const cfDir = join(ROOT, 'cors-relay-cf');
-  for (const f of ['shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'gmail-rest.ts']) {
-    copyFileSync(join(ROOT, 'cors-relay', f), join(cfDir, f));
+/* ── 12. multi-replica safety (k8s: N backend pods, one shared store) ───
+   Every race below was REAL with the old read-then-write pattern: the
+   mock store interleaves async callers exactly like two pods would. */
+async function testMultiReplica() {
+  console.log('\n[12] multi-replica safety — atomic store updates + cross-replica cache coherence');
+  const post = (cmd: string, body: unknown, headers: Record<string, string> = {}) => handlerUrl('?cmd=' + cmd, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+  });
+
+  console.log('  · parallel sign-ins: no minted session is lost');
+  resetState(); seedStandardWorld();
+  const toks = await Promise.all(Array.from({ length: 30 }, (_, i) => R.mintSession('u' + i + '@caucasusauto.com', 'email')));
+  const smap = blobMock.store.get(R.SESSIONS_KEY) as Record<string, any>;
+  for (const t of toks) assert.ok(smap[await R.sha256Hex(t)], 'every parallel-minted session must persist');
+
+  console.log('  · sign-out racing a sliding refresh: the revoked session stays revoked');
+  resetState(); seedStandardWorld();
+  const tok = await R.mintSession(VIEWER_EMAIL, 'email');
+  const h = await R.sha256Hex(tok);
+  const aged = blobMock.store.get(R.SESSIONS_KEY) as Record<string, any>;
+  aged[h].lastSeen = Date.now() - 2 * 60 * 60 * 1000;          /* due for a sliding refresh */
+  blobMock.store.set(R.SESSIONS_KEY, aged);
+  const realGet = blobMock.getJSON;
+  let injected = false;
+  (blobMock as any).getJSON = async (key: string) => {
+    const v = await realGet.call(blobMock, key);
+    if (key === R.SESSIONS_KEY && !injected) {                /* replica B signs out right after A's read */
+      injected = true;
+      await R.dropSession(new Request(RELAY, { headers: { 'x-jp-session': tok } }));
+    }
+    return v;
+  };
+  let raced: any;
+  try {
+    raced = await R.authSession(new Request(RELAY, { headers: { 'x-jp-session': tok } }));
+  } finally { (blobMock as any).getJSON = realGet; }
+  assert.equal(raced, null, 'a refresh racing a sign-out must not authenticate');
+  assert.ok(!(blobMock.store.get(R.SESSIONS_KEY) as Record<string, any>)[h], 'the revoked session must not be resurrected');
+
+  console.log('  · single-use code: parallel verifications → exactly one session');
+  resetState(); seedStandardWorld();
+  assert.equal((await post('auth:email-start', { email: VIEWER_EMAIL })).status, 200);
+  await waitForMail(1);
+  const code = String(upstream.platformEmails[0].text).match(/\b(\d{6})\b/)![1];
+  const wins = await Promise.all(Array.from({ length: 8 }, () => post('auth:email-verify', { email: VIEWER_EMAIL, code })));
+  assert.equal(wins.filter((r) => r.status === 200).length, 1, 'exactly ONE parallel verification may succeed');
+
+  console.log('  · attempt cap: parallel wrong guesses are all counted');
+  resetState(); seedStandardWorld();
+  assert.equal((await post('auth:email-start', { email: VIEWER_EMAIL })).status, 200);
+  await waitForMail(1);
+  const code3 = String(upstream.platformEmails[0].text).match(/\b(\d{6})\b/)![1];
+  const wrong = code3 === '123456' ? '654321' : '123456';
+  await Promise.all(Array.from({ length: 10 }, () => R.verifyEmailCode(VIEWER_EMAIL, wrong)));
+  const crec = (blobMock.store.get(R.EMAIL_CODES_KEY) as Record<string, any>)[VIEWER_EMAIL];
+  assert.equal(crec.attempts, 5, 'attempts must stop exactly at the cap (got ' + crec.attempts + ')');
+  assert.equal(await R.verifyEmailCode(VIEWER_EMAIL, code3), false, 'a burnt code never verifies');
+
+  console.log('  · send cooldown: parallel code requests → one code, one email');
+  resetState(); seedStandardWorld();
+  const sends = await Promise.all(Array.from({ length: 5 }, () => post('auth:email-start', { email: 'burst@caucasusauto.com' })));
+  assert.equal(sends.filter((r) => r.status === 200).length, 1, 'only one parallel code request may pass the cooldown');
+  await waitForMail(1);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(upstream.platformEmails.filter((m) => m.to === 'burst@caucasusauto.com').length, 1, 'exactly one email sent');
+
+  console.log('  · global rate limit is exact across replicas');
+  resetState(); seedStandardWorld();
+  let blocked = 0;
+  for (let i = 0; i < 10; i++) {
+    R.rateBuckets.clear();                                    /* every call lands on a "fresh" replica */
+    if (await R.rateLimit(new Request(RELAY + '?cmd=auth:email-start', { method: 'POST', headers: { 'x-forwarded-for': '9.9.9.9' } }))) blocked++;
   }
-  /* no runtime dependency on Val Town may remain in the worker sources
-     (URL or esm.town imports) — comments are allowed, so strip them first */
-  const valPat = /web\.val\.run|esm\.town/;
-  for (const f of ['index.ts', 'blob.ts', 'email.ts', 'gmail-rest.ts', 'shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'wrangler.jsonc', 'package.json']) {
-    const p = join(cfDir, f);
-    if (!existsSync(p)) continue;   /* packaging files appear with the k8s/CF handover commit */
-    const src = readFileSync(p, 'utf8');
-    const code = src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1 ');
-    assert.ok(!valPat.test(code), `${f} must not reference Val Town (web.val.run / esm.town) in code`);
+  assert.equal(blocked, 4, 'authEmailStart allows exactly 6/min account-wide (blocked ' + blocked + ' of 10)');
+
+  console.log('  · admin:rotate — concurrent rotations with the same token: one wins');
+  resetState(); seedStandardWorld();
+  const oldTok = 'A'.repeat(40);
+  blobMock.store.set(R.ADMIN_KEY, oldTok);
+  const [r1, r2] = await Promise.all([
+    post('admin:rotate', { newToken: 'B'.repeat(40) }, { 'x-jp-admin': oldTok }),
+    post('admin:rotate', { newToken: 'C'.repeat(40) }, { 'x-jp-admin': oldTok }),
+  ]);
+  assert.deepEqual([r1.status, r2.status].sort(), [200, 409], 'one rotation succeeds, the other is told to retry');
+
+  console.log('  · config epoch — a change on replica B reaches replica A immediately');
+  resetState(); seedStandardWorld();
+  await R.syncConfigEpoch();
+  assert.equal(await R.sessionsEnforced(), false, 'baseline: explicit OFF cached');
+  /* replica B turns enforcement ON (its own process: store write + epoch bump) */
+  blobMock.store.set(R.ENFORCE_KEY, { on: true, ts: Date.now() });
+  await blobMock.incr(R.CONFIG_EPOCH_KEY);
+  const anon = await handlerUrl('?cmd=board&bid=42&mode=light');
+  assert.equal(anon.status, 401, 'replica A must honour the new policy on its very next request');
+  /* desk allowlist: B adds a project → A sees it on its next request */
+  blobMock.store.set(R.DESK_EXTRA_KEY, { projects: ['FIN'] });
+  await blobMock.incr(R.CONFIG_EPOCH_KEY);
+  await R.syncConfigEpoch();
+  assert.ok((await R.deskProjects()).has('FIN'), 'desk allowlist change visible across replicas');
+  /* store outage on the epoch read → caches dropped (fail closed) */
+  blobMock.failKeys.add(R.CONFIG_EPOCH_KEY);
+  blobMock.failKeys.add(R.ENFORCE_KEY);
+  await R.syncConfigEpoch();
+  assert.equal(await R.sessionsEnforced(), true, 'unreadable store → enforcement treated as ON');
+  blobMock.failKeys.delete(R.CONFIG_EPOCH_KEY);
+  blobMock.failKeys.delete(R.ENFORCE_KEY);
+}
+
+/* ── store contract against a REAL Valkey (opt-in: JP_TEST_VALKEY_URL) ──
+   Four independent store instances (= four pods, four connections) hammer
+   the same keys; CAS must make every update land exactly once. */
+async function testValkeyStore() {
+  const url = process.env.JP_TEST_VALKEY_URL;
+  if (!url) { console.log('  (skipped — set JP_TEST_VALKEY_URL to run against a real Valkey)'); return; }
+  console.log('\n[13] Valkey store — CAS / windowed counter across 4 independent clients');
+  const nodeDir = join(ROOT, 'cors-relay-node');
+  const prefix = 'jptest:' + Math.random().toString(36).slice(2) + ':';
+  const pods: any[] = [];
+  for (let i = 0; i < 4; i++) {
+    const mod: any = await import(pathToFileURL(join(nodeDir, 'blob.ts')).href + '?pod' + i);
+    mod.bindValkey(url, { password: process.env.JP_TEST_VALKEY_PASSWORD || undefined, prefix });
+    pods.push(mod);
   }
-  const mod: any = await import(pathToFileURL(join(cfDir, 'index.ts')).href);
-  assert.ok(mod.default && typeof mod.default.fetch === 'function',
-    'the worker default export must expose fetch()');
+  try {
+    assert.ok(await pods[0].storePing(), 'PING answers');
+    await Promise.all(Array.from({ length: 200 }, (_, i) =>
+      pods[i % 4].blob.update('ctr', (c: any) => (Number(c) || 0) + 1)));
+    assert.equal(await pods[1].blob.getJSON('ctr'), 200, '200 concurrent CAS updates from 4 clients, none lost');
+    await Promise.all(Array.from({ length: 40 }, (_, i) =>
+      pods[i % 4].blob.update('map', (m: any) => ({ ...(m || {}), ['k' + i]: i }))));
+    assert.equal(Object.keys(await pods[2].blob.getJSON('map')).length, 40, 'map upserts: all 40 keys present');
+    const ns = await Promise.all(Array.from({ length: 30 }, (_, i) => pods[i % 4].blob.incrWindow('rl', 60_000)));
+    assert.deepEqual([...ns].sort((a, b) => a - b), Array.from({ length: 30 }, (_, i) => i + 1), 'windowed counter is exact');
+    const firsts = await Promise.all(Array.from({ length: 4 }, (_, i) =>
+      pods[i].blob.update('seed', (cur: any) => (cur ? undefined : 'pod' + i))));
+    assert.ok(firsts.every((v: any) => v === firsts[0]), 'set-if-absent: every pod observes the same single winner');
+    assert.equal(await pods[3].blob.getJSON('nope'), null, 'absent key → null');
+  } finally {
+    const { Valkey } = await import(pathToFileURL(join(nodeDir, 'valkey.ts')).href);
+    const c = new Valkey(url, { password: process.env.JP_TEST_VALKEY_PASSWORD || undefined });
+    await c.cmd('DEL', prefix + 'ctr', prefix + 'map', prefix + 'rl', prefix + 'seed');
+    await c.close();
+    for (const p of pods) await p.closeStore();
+  }
 }
 
 /* ── syntax check every shipped JS bundle (node --check) ─────────────── */
@@ -1290,8 +1413,9 @@ await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30No
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);
 await test('30 Nov round 3 — trusted-IP identity, CSP strictness, no inline scripts', test30NovRound3);
 await test('Org-mail sender — gmail-rest helper + admin mail cmds', testOrgMail);
-await test('k8s container — Node relay server: graph, val-free, real smoke, blob, email fallback', testNodeContainer);
-await test('CF migration — worker graph in sync, parses and links', testCfGraph);
+await test('k8s backend — Node server: third-party-free, real smoke, store, email', testNodeContainer);
+await test('multi-replica safety — atomic updates, exact limits, config epoch', testMultiReplica);
+await test('Valkey store contract (opt-in)', testValkeyStore);
 await test('node --check on all shipped bundles', testSyntax);
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
 if (failures.length) {

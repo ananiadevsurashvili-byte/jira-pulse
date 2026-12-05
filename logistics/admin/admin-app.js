@@ -4,7 +4,7 @@
    Metrics: KPIs, canvas charts, per-user & per-direction leaderboards, login activity. */
 
 /* ═══ 1. Constants & state ═══ */
-const PUB_RELAY = 'https://gensweaty--65df49bca6d911f19f231607ee4eb77e.web.val.run/';
+const PUB_RELAY = '/api/';   /* backend: same-origin k8s ingress route (separate Deployment) */
 const PUBLISH_DOMAIN = 'caucasusauto.com';
 const GOOGLE_CLIENT_ID = '671098966570-21bp1aeud5o2glbjsliif3foi6n71gmh.apps.googleusercontent.com';
 const JIRA_DOMAIN = 'caucasusauto.atlassian.net';

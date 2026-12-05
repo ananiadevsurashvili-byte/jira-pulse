@@ -30,7 +30,7 @@ function escapeHtml(s) {
 }
 
 /* ── constants (same values as the main app) ───────────────────────── */
-const PUB_RELAY = 'https://gensweaty--65df49bca6d911f19f231607ee4eb77e.web.val.run/';
+const PUB_RELAY = '/api/';   /* backend: same-origin k8s ingress route (separate Deployment) */
 const PUBLISH_DOMAIN = 'caucasusauto.com';   /* allowed email domain */
 const GOOGLE_CLIENT_ID = '671098966570-21bp1aeud5o2glbjsliif3foi6n71gmh.apps.googleusercontent.com';
 

@@ -91,7 +91,7 @@
     return data;
   }
 
-  /* The relay generates + emails a random code (server-side FormSubmit) */
+  /* The relay generates + emails a random code (server-side, org mailbox) */
   async function sendEmailCode(relayUrl, email) {
     var res = await request(relayUrl, 'auth:email-start', {
       method: 'POST', body: { email: email },

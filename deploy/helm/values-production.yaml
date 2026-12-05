@@ -1,13 +1,5 @@
-# JiraPulse local volume for the production cluster (namespace main).
+# JiraPulse overrides for the production cluster (namespace main).
 # Layered on top of values.yaml via HELM_VALUES_FILE_PRODUCTION.
 #
-# Leave both fields empty  -> the local-path provisioner creates the volume
-#                             on the node the pod is first scheduled to.
-# Fill in BOTH fields      -> the chart creates a static local PV
-#                             "jirapulse-data-pv" on that node/directory and
-#                             pins the pod there (directory must exist on the
-#                             node beforehand; owner fixed to 101:101 at start).
-persistence:
-  local:
-    path: /opt/jirapulse-data   # must exist on worker02 before the first deploy
-    nodeName: worker02          # kubernetes.io/hostname of the node
+# Persistence is disabled (stateless static nginx), so no local PV is
+# pinned to a node. The former PV pointed at worker02:/opt/jirapulse-data. See values.yaml.

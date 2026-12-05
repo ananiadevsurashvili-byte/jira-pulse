@@ -1,3 +1,6 @@
+# JiraPulse frontend — static pages only (nginx-unprivileged, port 8080).
+# The backend is a separate Deployment; the ingress routes /api/ to it.
+# Build context: repository root (docker build -f docker/frontend/Dockerfile .)
 FROM nginxinc/nginx-unprivileged:stable-alpine
 
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf

@@ -1,5 +1,6 @@
 /**
- * JiraPulse — shared online CORS relay for Jira Cloud (Val Town free tier).
+ * JiraPulse — backend ("relay") for Jira Cloud, served same-origin at /api/
+ * by the company Kubernetes ingress (separate Deployment, shared Valkey store).
  * ============================================================================
  * TWO roles in one val:
  *
@@ -9,7 +10,7 @@
  *    verbatim so every visitor uses their own Jira credentials.
  *
  * 2) PUBLISH BACKEND: stores the *publish configuration* (which boards are
- *    published + the chart layout) in Val Town blob storage so that viewers on
+ *    published + the chart layout) in the shared store so that viewers on
  *    ANY device see the boards immediately after signing in — no localStorage
  *    per-browser store, no admin republish needed for data freshness.
  *    The DATA itself is never stored: viewers always get live Jira numbers
@@ -31,10 +32,8 @@
  * "x-jp-admin" header (POST) and checked against the token stored WITH the
  * config (rotate-on-publish keeps it in sync between app + relay).
  *
- * Deployed endpoint:
- *   https://gensweaty--65df49bca6d911f19f231607ee4eb77e.web.val.run/
- * Val page:
- *   https://www.val.town/x/gensweaty/jira-relay/code/
+ * Deployed endpoint (same origin as the pages):
+ *   https://jirapulse.caucasusauto.com/api/   (test: jirapulse-test.caucasusauto.com)
  */
 import { blob } from "./blob.ts";
 import {
@@ -46,12 +45,13 @@ import {
   anonSessionGate, authSession, dropSession, isAdminEmail, mintSession,
   orgEmailOk, peekSession, sessionPublic, sessionsEnforced, setEnforceFlag,
   startEmailCode, verifyEmailCode, verifyGoogleIdToken,
+  bumpConfigEpoch, onConfigEpochChange, syncConfigEpoch,
 } from "./auth.ts";
 import { readMailConfig, saveMailConfig, mailConfigComplete } from "./email.ts";
 
 const ALLOWED_HOST = /(^|\.)atlassian\.net$/i;
 
-/* blob keys (Val Town blobs are account-scoped, so prefix for safety) */
+/* store keys (prefixed: the store may be shared) */
 const PUB_KEY = "jirapulse_publish_v1";
 export const ADMIN_KEY = "jirapulse_publish_admin_v1";
 /* SLA goals shared by the logistics admin dashboard + public desk task list.
@@ -82,8 +82,9 @@ const COMPLEXITY_FIELD_TTL = 24 * 60 * 60 * 1000;
 /* Admin auth: the shared secret lives ONLY in blob storage (ADMIN_KEY) — it is
    never hardcoded in this source and never shipped to browsers. When the blob
    holds no token the relay FAILS CLOSED: every admin-gated command returns 401
-   until an operator seeds a token (first-time seeding is done in the Val Town
-   editor; rotation happens via ?cmd=admin:rotate with the current token). */
+   until an operator seeds a token (first boot: JP_SEED_ADMIN_TOKEN from the
+   Vault-backed Secret, set-if-absent; rotation via ?cmd=admin:rotate with the
+   current token). */
 
 
 /* constant-time admin-token comparison: both sides are hashed and the digests
@@ -145,10 +146,11 @@ function applyCors(request: Request, resp: Response): Response {
    Town's multi-isolate runtime, so the scopes that matter for account
    security (Google sign-in, email-code sending + verification, session
    commands, admin writes) are ALSO bounded account-wide.
-   Tier 2 counters are approximate under concurrent writes (read-modify-
-   write, no lost-lock) and fail OPEN on storage outage — throttling is
-   protection, not authentication; the in-memory tier still applies. Data
-   read scopes stay Tier-1-only so a page view never pays a blob write. */
+   Tier 2 counters are EXACT across replicas (one atomic INCR+PEXPIRE per
+   identity/scope window on the shared store) and fail OPEN on storage
+   outage — throttling is protection, not authentication; the in-memory
+   tier still applies. Data read scopes stay Tier-1-only so a page view
+   never pays a store write. */
 const RATE_LIMITS: Record<string, { limit: number; windowMs: number }> = {
   proxy: { limit: 240, windowMs: 60_000 },
   board: { limit: 120, windowMs: 60_000 },
@@ -193,39 +195,30 @@ const GLOBAL_SCOPES = new Set(["write", "authGoogle", "authEmailStart", "authEma
 async function globalLimit(identity: string, scope: string, limit: number, windowMs: number): Promise<boolean> {
   if (!GLOBAL_SCOPES.has(scope)) return false;
   try {
-    const now = Date.now();
-    const map = ((await blob.getJSON(RL_GLOBAL_KEY)) || {}) as Record<string, { n: number; resetAt: number }>;
-    for (const k of Object.keys(map)) if (map[k].resetAt <= now) delete map[k];
-    const key = identity + '|' + scope;
-    const b = map[key];
-    if (!b || b.resetAt <= now) {
-      map[key] = { n: 1, resetAt: now + windowMs };
-      await blob.setJSON(RL_GLOBAL_KEY, map);
-      return false;
-    }
-    b.n += 1;
-    await blob.setJSON(RL_GLOBAL_KEY, map);
-    return b.n > limit;
+    const n = await blob.incrWindow(RL_GLOBAL_KEY + ':' + identity + '|' + scope, windowMs);
+    return n > limit;
   } catch {
     return false;   /* storage outage → Tier 2 disabled (open); Tier 1 still applies */
   }
 }
-/* 30 Nov round 3 — trusted forwarded-IP handling.
-   Val Town serves the val behind Cloudflare: the INGRESS appends its own
-   hop at the very END of X-Forwarded-For, so the rightmost entry is the
-   platform's edge IP — SHARED by every caller (taking it would funnel all
-   users into one abuse bucket). The entry added just BEFORE the platform
-   hops is the true client IP, appended by trusted infrastructure and
-   therefore NOT controllable by the caller. Rule: walk the chain from the
-   right, skip hops inside the platform's published edge ranges, and use
-   the first remaining value. Client-supplied values sit to the LEFT and
+/* 30 Nov round 3 — trusted forwarded-IP handling (k8s: HAProxy ingress).
+   The cluster ingress APPENDS the address it received the connection from
+   at the very END of X-Forwarded-For, so the rightmost entry is set by
+   trusted infrastructure and is NOT controllable by the caller. If a
+   trusted L7 proxy sits in front of the ingress (e.g. a CDN edge), its hop
+   is the rightmost one instead — SHARED by every caller — so such hops are
+   skipped. Rule: walk the chain from the right, skip hops inside the
+   trusted proxy ranges (built-in CDN edge list + JP_TRUSTED_PROXY_CIDRS),
+   and use the first remaining value. Client-supplied values sit to the LEFT and
    can never reach the trusted zone. If every value is a platform hop
    (junk crafted from edge ranges), the identity degrades to the SHARED
    'ip:unknown' bucket — throttled together, never unlimited. x-real-ip is
    only consulted when no XFF chain exists (the edge strips caller-set
    values — verified live: a spoofed x-real-ip arrived as null). */
 const TRUSTED_EDGE_CIDRS = [
-  /* Cloudflare published ranges (Val Town's edge) */
+  /* operator-supplied trusted proxies in front of the ingress (comma list) */
+  ...String((globalThis as any).process?.env?.JP_TRUSTED_PROXY_CIDRS || '').split(',').map((x: string) => x.trim()).filter(Boolean),
+  /* Cloudflare published edge ranges (harmless when no CDN is in front) */
   '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
   '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
   '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
@@ -338,6 +331,9 @@ async function rateLimit(request: Request): Promise<boolean> {
 
 /* ────────────────────────── entrypoint ────────────────────────── */
 async function handler(request: Request): Promise<Response> {
+  /* cross-replica cache coherence: drop stale config caches if another
+     replica changed shared config since this process last looked */
+  if (request.method !== 'OPTIONS') await syncConfigEpoch();
   const resp = await route(request);
   return applyCors(request, resp);
 }
@@ -366,6 +362,7 @@ async function route(request: Request): Promise<Response> {
         try { body = await request.json(); } catch { return json({ error: 'invalid JSON body' }, 400); }
         if (!body || typeof body !== 'object') return json({ error: 'config must be an object' }, 400);
         await blob.setJSON(PUB_KEY, body);
+        await bumpConfigEpoch();
         /* anonymous proxy reads scope themselves against the published
            boards — rebuild the derived project allowlist in the background */
         publishedProjects(true).catch(() => { /* best-effort */ });
@@ -375,6 +372,7 @@ async function route(request: Request): Promise<Response> {
       if (cmd === 'publish:clear') {
         if (!(await adminAuthed(request))) return json({ error: 'admin auth required' }, 401);
         await blob.setJSON(PUB_KEY, null);
+        await bumpConfigEpoch();
         /* nothing is published anymore → anonymous reads shrink to the
            built-in desk projects immediately */
         _pubProjectsCache = { set: new Set(DESK_PROJECTS), freshUntil: Date.now() + PUB_PROJECTS_TTL, lastFailAt: 0 };
@@ -391,6 +389,7 @@ async function route(request: Request): Promise<Response> {
           token: String(body.token),
           savedAt: Date.now(),
         });
+        await bumpConfigEpoch();
         return json({ ok: true });
       }
 
@@ -460,7 +459,17 @@ async function route(request: Request): Promise<Response> {
         if (!/^[A-Za-z0-9_\-]{24,96}$/.test(next)) {
           return json({ error: 'newToken must be 24-96 chars of [A-Za-z0-9_-]' }, 400);
         }
-        await blob.setJSON(ADMIN_KEY, next);
+        /* atomic: rotate only if the stored token is STILL the one that
+           authorized this request (two concurrent rotations cannot both win) */
+        const presented = request.headers.get('x-jp-admin') || '';
+        let rotated = false;
+        await blob.update(ADMIN_KEY, async (cur: any) => {
+          rotated = false;
+          if (!cur || !(await tokenMatches(presented, String(cur)))) return undefined;
+          rotated = true;
+          return next;
+        });
+        if (!rotated) return json({ error: 'admin token changed concurrently — retry with the current token' }, 409);
         return json({ ok: true, rotatedAt: Date.now() });
       }
       if (cmd === 'mail:config') {
@@ -573,22 +582,28 @@ async function route(request: Request): Promise<Response> {
         if (!/^[A-Z][A-Z0-9_]{1,9}$/.test(project)) {
           return json({ error: 'invalid project key' }, 400);
         }
-        let cur: string[] = [];
+        let set = new Set<string>();
         try {
-          const b = await blob.getJSON(DESK_EXTRA_KEY) as any;
-          if (b && Array.isArray(b.projects)) cur = b.projects.map((p: any) => String(p));
-        } catch { /* start empty */ }
-        const set = new Set(cur);
-        if (cmd === 'desk:allow') set.add(project); else set.delete(project);
-        try {
-          await blob.setJSON(DESK_EXTRA_KEY, { projects: [...set], savedAt: Date.now() });
-        } catch { return json({ error: 'blob write failed' }, 500); }
+          await blob.update(DESK_EXTRA_KEY, (b: any) => {
+            set = new Set<string>((b && Array.isArray(b.projects)) ? b.projects.map((p: any) => String(p)) : []);
+            if (cmd === 'desk:allow') set.add(project); else set.delete(project);
+            return { projects: [...set], savedAt: Date.now() };
+          });
+        } catch { return json({ error: 'store write failed' }, 500); }
+        await bumpConfigEpoch();
         resetDeskProjectsCache();
         return json({ ok: true, deskProjects: [...DESK_PROJECTS, ...set].sort() });
       }
 
       return json({ error: 'unknown cmd: ' + cmd }, 400);
     } catch (e) {
+      /* shared store briefly unreachable (e.g. Valkey restart): retryable 503,
+         no internal detail */
+      if (/^(ValkeyError|Error): (valkey:|store )|ECONNREFUSED|ECONNRESET|EAI_AGAIN/.test(String(e))) {
+        return new Response(JSON.stringify({ error: 'storage temporarily unavailable — retry shortly' }), {
+          status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': '5', ...CORS_HEADERS },
+        });
+      }
       return json({ error: 'command failed', detail: String(e) }, 500);
     }
   }
@@ -881,37 +896,48 @@ const LG_PING_COOLDOWN_MS = 60 * 1000;      /* min gap between accepted upserts 
 type LgLoginRec = { email: string; firstTs: number; lastTs: number; count: number; lastUa: string };
 
 async function lgUpsertLogin(surface: "desk" | "admin", email: string, now: number, ua: string): Promise<LgLoginRec> {
-  const map2 = (await blob.getJSON(LG_LOGINS_V2_KEY)) || { desk: {}, admin: {} };
-  if (!map2.desk) map2.desk = {};
-  if (!map2.admin) map2.admin = {};
-  const bucket = surface === "admin" ? map2.admin : map2.desk;
-  /* legacy seed: migrate an existing v1 record into desk (the desk page is
-     where most traffic came from while v1 was the only sink) */
-  if (!bucket[email]) {
-    const legacy = (await blob.getJSON(LG_LOGINS_KEY)) || {};
-    const lr = legacy[email];
-    if (lr) bucket[email] = { email, firstTs: Number(lr.firstTs) || now, lastTs: Number(lr.lastTs) || 0, count: Number(lr.count) || 0, lastUa: String(lr.lastUa || "") };
-  }
-  const rec: LgLoginRec = bucket[email] || { email, firstTs: now, lastTs: 0, count: 0, lastUa: "" };
-  /* write-cooldown: repeat pings inside the window are pure no-ops. The
-     client fires these fire-and-forget and ignores the response, and the
-     30 min session gap dwarfs the cooldown, so real users see no change —
-     this only caps blob-write spam from scripted floods. */
-  if (now - Number(rec.lastTs || 0) < LG_PING_COOLDOWN_MS) return rec;
-  const isNewSession = now - Number(rec.lastTs || 0) > 30 * 60 * 1000;  /* 30min gap = new "session" */
-  bucket[email] = {
-    email,
-    firstTs: Number(rec.firstTs) || now,
-    lastTs: now,
-    count: (Number(rec.count) || 0) + (isNewSession ? 1 : 0),
-    lastUa: ua,
-  };
-  await blob.setJSON(LG_LOGINS_V2_KEY, map2);
+  /* legacy seed: an existing v1 record migrates into the bucket (the desk
+     page is where most traffic came from while v1 was the only sink) */
+  const legacy = (await blob.getJSON(LG_LOGINS_KEY)) || {};
+  const lr = legacy[email];
+  let out: LgLoginRec | null = null;
+  let wrote = false;
+  /* one atomic read-modify-write per pinging viewer: concurrent pings from
+     different viewers on different replicas no longer overwrite each other */
+  await blob.update(LG_LOGINS_V2_KEY, (cur: any) => {
+    wrote = false;
+    const map2 = cur || { desk: {}, admin: {} };
+    if (!map2.desk) map2.desk = {};
+    if (!map2.admin) map2.admin = {};
+    const bucket = surface === "admin" ? map2.admin : map2.desk;
+    if (!bucket[email] && lr) bucket[email] = { email, firstTs: Number(lr.firstTs) || now, lastTs: Number(lr.lastTs) || 0, count: Number(lr.count) || 0, lastUa: String(lr.lastUa || "") };
+    const rec: LgLoginRec = bucket[email] || { email, firstTs: now, lastTs: 0, count: 0, lastUa: "" };
+    /* write-cooldown: repeat pings inside the window are pure no-ops. The
+       client fires these fire-and-forget and ignores the response, and the
+       30 min session gap dwarfs the cooldown, so real users see no change —
+       this only caps store-write spam from scripted floods. */
+    if (now - Number(rec.lastTs || 0) < LG_PING_COOLDOWN_MS) { out = rec; return undefined; }
+    const isNewSession = now - Number(rec.lastTs || 0) > 30 * 60 * 1000;  /* 30min gap = new "session" */
+    bucket[email] = {
+      email,
+      firstTs: Number(rec.firstTs) || now,
+      lastTs: now,
+      count: (Number(rec.count) || 0) + (isNewSession ? 1 : 0),
+      lastUa: ua,
+    };
+    out = bucket[email];
+    wrote = true;
+    return map2;
+  });
+  const rec = out as unknown as LgLoginRec;
+  if (!wrote) return rec;
   /* keep v1 in sync as a running union so downgrades / older admin builds still see something */
-  const v1 = (await blob.getJSON(LG_LOGINS_KEY)) || {};
-  v1[email] = { email, firstTs: bucket[email].firstTs, lastTs: now, count: Math.max(Number(v1[email]?.count) || 0, bucket[email].count), lastUa: ua };
-  await blob.setJSON(LG_LOGINS_KEY, v1);
-  return bucket[email];
+  await blob.update(LG_LOGINS_KEY, (cur: any) => {
+    const v1 = cur || {};
+    v1[email] = { email, firstTs: rec.firstTs, lastTs: now, count: Math.max(Number(v1[email]?.count) || 0, rec.count), lastUa: ua };
+    return v1;
+  });
+  return rec;
 }
 
 async function handleLgPing(request: Request): Promise<Response> {
@@ -996,6 +1022,12 @@ const PUB_PROJECTS_TTL = 24 * 60 * 60 * 1000;
 let _pubProjectsCache: { set: Set<string>; freshUntil: number; lastFailAt: number } = {
   set: new Set<string>(DESK_PROJECTS), freshUntil: 0, lastFailAt: 0,
 };
+/* another replica published/unpublished/changed creds → drop this copy
+   (fail closed until the next rebuild: built-in desk projects only) */
+onConfigEpochChange(() => {
+  _pubProjectsCache = { set: new Set<string>(DESK_PROJECTS), freshUntil: 0, lastFailAt: 0 };
+});
+onConfigEpochChange(() => resetDeskProjectsCache());
 
 async function publishedProjects(force = false): Promise<Set<string>> {
   const now = Date.now();
@@ -1264,6 +1296,5 @@ async function anonAttachmentGet(request: Request, targetUrl: URL, jpKey: string
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
-// Val Town HTTP val entrypoint: the platform invokes the default export
-// per-request — do NOT call Deno.serve here.
+// Request → Response entrypoint; served by server.ts (node:http)
 export default handler;

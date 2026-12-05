@@ -1,0 +1,118 @@
+# JiraPulse BACKEND (relay) on the shared "cai" chart (>= 0.7.2).
+# Helm release "jirapulsebackend" (the shared pipeline strips non-alphanumerics),
+# deployed by the deploy_backend_* jobs in .gitlab-ci.yml. Image:
+# $CI_REGISTRY_IMAGE/backend (docker/backend/Dockerfile).
+#
+# Traffic: the ingress routes https://<host>/api → this Service (same host as
+# the frontend release, longest prefix wins). Same origin for the browser —
+# no CORS, no third-party host in the CSP.
+# State: NONE in the pod. Everything lives in the shared Valkey release
+# "jirapulsevalkey" (atomic updates → any number of replicas is safe).
+# Secrets: Kubernetes Secret "jirapulse-env", written by the deploy job from
+# Vault (VAULT_ENV_K8S_SECRET); never in this repo or the image.
+
+replicaCount: 2
+autoscaling:
+  enabled: false
+
+# zero-downtime rollouts: a new pod must be Ready before an old one goes
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
+ports:
+  enabled: true
+  name: http
+  containerPort: 8787
+  protocol: TCP
+service:
+  type: ClusterIP
+  port: 8787
+  targetPort: 8787
+
+ingress:
+  enabled: true
+  path: /api
+  pathType: Prefix
+  annotations:
+    kubernetes.io/ingress.class: haproxy
+    # Jira board aggregates can take >50 s (haproxytech ingress annotation)
+    haproxy.org/timeout-server: "120s"
+
+envVars:
+  JP_BIND: "0.0.0.0"
+  JP_PORT: "8787"
+  # Service of the jirapulsevalkey release (same namespace)
+  JP_VALKEY_URL: "redis://jirapulsevalkey-cai:6379/0"
+  JP_SHUTDOWN_GRACE_MS: "20000"
+# JP_VALKEY_PASSWORD, SMTP_USER, SMTP_PASS, EMAIL_FROM, JP_SEED_ADMIN_TOKEN
+envFrom:
+  - secretRef:
+      name: jirapulse-env
+
+# readiness = the shared store answers PING (a pod that cannot reach Valkey
+# leaves the Service instead of answering 500s); liveness = event loop alive
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  initialDelaySeconds: 2
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 2
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 10
+  periodSeconds: 20
+  timeoutSeconds: 3
+# keep serving while the endpoint is removed from the ingress backend; the
+# process then drains in-flight requests on SIGTERM (JP_SHUTDOWN_GRACE_MS)
+lifecycle:
+  preStop:
+    exec:
+      command: ["sleep", "5"]
+terminationGracePeriodSeconds: 40
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# spread the replicas over nodes when possible
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: jirapulsebackend
+
+# node:24-alpine "node" user; the backend writes nothing to disk
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+serviceAccount:
+  create: true
+persistence:
+  enabled: false

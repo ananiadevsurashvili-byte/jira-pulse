@@ -1,13 +1,5 @@
-# JiraPulse local volume for the test cluster (namespace cai-test).
+# JiraPulse overrides for the test cluster (namespace cai-test).
 # Layered on top of values.yaml via HELM_VALUES_FILE_TEST.
 #
-# Leave both fields empty  -> the local-path provisioner creates the volume
-#                             on the node the pod is first scheduled to.
-# Fill in BOTH fields      -> the chart creates a static local PV
-#                             "jirapulse-data-pv" on that node/directory and
-#                             pins the pod there (directory must exist on the
-#                             node beforehand; owner fixed to 101:101 at start).
-persistence:
-  local:
-    path: ""        # e.g. /opt/local-path-provisioner/jirapulse-data
-    nodeName: ""    # kubernetes.io/hostname of the node
+# Persistence is disabled (stateless static nginx), so no local PV is
+# pinned to a node. See values.yaml.

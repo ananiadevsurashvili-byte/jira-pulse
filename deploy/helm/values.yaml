@@ -1,22 +1,59 @@
-# JiraPulse overrides for the shared "cai" Helm chart (>= 0.7.1).
+# JiraPulse overrides for the shared "cai" Helm chart (>= 0.7.2).
 # Applied to every environment by the DevOps frontend template through
-# HELM_VALUES_FILE; the optional fixed node / host path of the local volume
-# is set per environment in values-test.yaml / values-production.yaml
-# (HELM_VALUES_FILE_TEST / _PRODUCTION, layered on top of this file).
+# HELM_VALUES_FILE; per-environment overrides live in values-test.yaml /
+# values-production.yaml (HELM_VALUES_FILE_TEST / _PRODUCTION, layered on top).
 # The template's --set flags (image, ingress host, ASPNETCORE_ENVIRONMENT)
-# still take precedence.
-# Persistence runbook (backup/restore/verification): docs/PERSISTENCE.md
+# still take precedence (ASPNETCORE_ENVIRONMENT is injected by the shared
+# template for every app; unused by nginx, harmless).
+#
+# FRONTEND release ("jirapulse"): static pages only (nginx, no state), so it
+# runs stateless: 2 replicas, zero-downtime rolling updates, no volume.
+# The backend is a SEPARATE release on the same host: values in
+# deploy/helm/backend/ (ingress path /api), its shared store in
+# deploy/helm/valkey/. See DEPLOYMENT.md.
 
-# single writer: the relay keeps its state as JSON files (last-writer-wins)
-replicaCount: 1
+replicaCount: 2
 autoscaling:
   enabled: false
-# old pod must release the volume before the new one starts -> never two writers
-strategy:
-  type: Recreate
 
-# nginx-unprivileged runs as uid/gid 101; the Node relay in the same
-# container runs as the same non-root user
+# never drop below 2 ready pods during a rollout (fixes HAProxy
+# "backend has no server available" 503s seen with Recreate)
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
+readinessProbe:
+  httpGet:
+    path: /
+    port: http
+  initialDelaySeconds: 2
+  periodSeconds: 5
+livenessProbe:
+  httpGet:
+    path: /
+    port: http
+  initialDelaySeconds: 10
+  periodSeconds: 20
+# keep serving while the endpoint is removed from the ingress backend
+lifecycle:
+  preStop:
+    exec:
+      command: ["sleep", "10"]
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# nginx-unprivileged runs as uid/gid 101
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 101
@@ -30,31 +67,8 @@ securityContext:
   capabilities:
     drop: ["ALL"]
 
-envVars:
-  JP_DATA_DIR: /data/jirapulse
-
+# stateless: no PVC/PV is rendered or mounted. The existing jirapulse-data
+# PVC/PV carry helm.sh/resource-policy=keep and are left in place (orphaned);
+# delete them manually once no longer needed.
 persistence:
-  enabled: true
-  claimName: jirapulse-data
-  # local disk of one node (no NFS). A local volume lives on exactly one
-  # node: ReadWriteOnce, no failover - back it up (docs/PERSISTENCE.md)
-  storageClass: local-path
-  accessModes:
-    - ReadWriteOnce
-  size: 10Gi
-  mountPath: /data/jirapulse
-  # Empty persistence.local.path (default) = dynamic provisioning by the
-  # local-path StorageClass. Set local.path + local.nodeName per environment
-  # (values-<env>.yaml) to pin the data to a fixed node/directory instead.
-  # Hard gate: the app never starts unless the volume is mounted at
-  # mountPath and writable by uid 101.
-  volumeCheck:
-    enabled: true
-  # chown once as root so uid 101 owns the directory (host-path volumes
-  # ignore fsGroup)
-  volumePermissions:
-    enabled: true
-    owner: "101:101"
-    resources:
-      requests: {cpu: 10m, memory: 16Mi}
-      limits: {memory: 32Mi}
+  enabled: false

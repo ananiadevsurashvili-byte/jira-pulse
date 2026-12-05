@@ -1,0 +1,119 @@
+# JiraPulse shared store: a dedicated Valkey on the shared "cai" chart (>= 0.7.2).
+# Helm release "jirapulsevalkey" → Service "jirapulsevalkey-cai:6379",
+# deployed by the (manual) deploy_valkey_* jobs in .gitlab-ci.yml BEFORE the
+# first backend deploy.
+#
+# Why dedicated (not the shared redis-ha in namespace "redis"): that cluster
+# runs WITHOUT auth and with RDB-only persistence; this store holds the Jira
+# read-only credentials, the admin token and all sessions, so it gets its own
+# password (Vault) and an append-only file (fsync every second).
+#
+# One writer, one pod: the data volume is ReadWriteOnce on local-path, so the
+# old pod must stop before the new one starts (Recreate). During a Valkey
+# restart (image upgrade / node drain) the backend pods turn NotReady for a
+# few seconds — /api answers 503, the pages keep working.
+
+replicaCount: 1
+autoscaling:
+  enabled: false
+strategy:
+  type: Recreate
+
+image:
+  # Valkey project image on ECR Public (no Docker Hub rate limits)
+  repository: public.ecr.aws/valkey/valkey
+  tag: "8.1-alpine"
+  pullPolicy: IfNotPresent
+
+ports:
+  enabled: true
+  name: valkey
+  containerPort: 6379
+  protocol: TCP
+service:
+  type: ClusterIP
+  port: 6379
+  targetPort: 6379
+
+ingress:
+  enabled: false
+
+# chart default envVars (ASPNETCORE_*) are harmless here
+extraEnv:
+  - name: VALKEY_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: jirapulse-env
+        key: JP_VALKEY_PASSWORD
+
+# The password is written to a 0600 include file — never on the command line
+# (visible in /proc) and never empty (refuse to start unauthenticated).
+command: ["sh", "-c"]
+args:
+  - |
+    set -eu
+    [ -n "${VALKEY_PASSWORD:-}" ] || { echo "VALKEY_PASSWORD is empty - refusing to start without auth"; exit 1; }
+    umask 077
+    printf 'requirepass "%s"\n' "$VALKEY_PASSWORD" > /tmp/auth.conf
+    exec valkey-server --include /tmp/auth.conf \
+      --bind 0.0.0.0 --port 6379 --dir /data \
+      --appendonly yes --appendfsync everysec \
+      --save "3600 1 300 100 60 10000" \
+      --maxmemory 256mb --maxmemory-policy noeviction
+
+# readiness: authenticated PING (VALKEYCLI_AUTH keeps the password off argv)
+readinessProbe:
+  exec:
+    command: ["sh", "-c", "VALKEYCLI_AUTH=\"$VALKEY_PASSWORD\" REDISCLI_AUTH=\"$VALKEY_PASSWORD\" valkey-cli -p 6379 ping | grep -q PONG"]
+  initialDelaySeconds: 3
+  periodSeconds: 5
+  timeoutSeconds: 3
+livenessProbe:
+  tcpSocket:
+    port: valkey
+  initialDelaySeconds: 15
+  periodSeconds: 20
+terminationGracePeriodSeconds: 30
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 384Mi
+
+# valkey image user: uid 999, gid 1000; /tmp holds the generated auth include
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 999
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+
+podDisruptionBudget:
+  enabled: false
+
+persistence:
+  enabled: true
+  claimName: jirapulse-valkey-data
+  storageClass: local-path
+  accessModes:
+    - ReadWriteOnce
+  size: 2Gi
+  mountPath: /data
+  # app container only starts if /data is a real, writable mount
+  volumeCheck:
+    enabled: true
+  # host-path volumes ignore fsGroup → chown once as root
+  volumePermissions:
+    enabled: true
+    owner: "999:1000"
+    resources:
+      requests: {cpu: 10m, memory: 16Mi}
+      limits: {memory: 32Mi}

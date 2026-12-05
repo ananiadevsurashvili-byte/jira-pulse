@@ -4,7 +4,8 @@
      2. SMTP submission to the org mailbox via native Node sockets
         (smtp.gmail.com; port 465 implicit TLS by default, 587 STARTTLS
         supported — see SMTP_PORT env)
-     3. throw → the FormSubmit Stage-2 fallback in auth.ts engages
+     3. throw → auth.ts records the delivery as failed (no third-party
+        fallback; the user requests a new code)
    Same contract as the test mock: sendPlatformEmail({ to, subject, text }).
 
    Configuration comes from the environment (safe for the DevOps Vault
@@ -30,13 +31,14 @@ export async function readMailConfig(): Promise<Partial<GmailRestConfig> | null>
 }
 
 export async function saveMailConfig(patch: Partial<GmailRestConfig>): Promise<Partial<GmailRestConfig>> {
-  const cur = (await readMailConfig()) || {};
-  const next: Partial<GmailRestConfig> = { ...cur };
-  for (const k of ['clientId', 'clientSecret', 'refreshToken', 'from'] as const) {
-    if (patch[k] != null) next[k] = String(patch[k]).trim();
-  }
-  await blob.setJSON(MAIL_CONFIG_KEY, next);
-  return next;
+  /* atomic partial upsert (concurrent admin edits never drop a field) */
+  return await blob.update(MAIL_CONFIG_KEY, (cur: any) => {
+    const next: Partial<GmailRestConfig> = { ...((cur && typeof cur === 'object') ? cur : {}) };
+    for (const k of ['clientId', 'clientSecret', 'refreshToken', 'from'] as const) {
+      if (patch[k] != null) next[k] = String(patch[k]).trim();
+    }
+    return next;
+  });
 }
 
 export function mailConfigComplete(cfg: Partial<GmailRestConfig> | null): boolean {
@@ -94,8 +96,9 @@ async function readResponse(read: () => Promise<string>): Promise<number> {
 }
 
 /* one full SMTP dialogue on an established socket (TLS for 465, or the
-   TLS socket after the STARTTLS upgrade for 587) */
-async function smtpDialogue(sock: any, from: string, to: string, subject: string, text: string): Promise<void> {
+   TLS socket after the STARTTLS upgrade for 587). After STARTTLS the server
+   sends NO new greeting (RFC 3207 §4.2) — the client re-issues EHLO. */
+async function smtpDialogue(sock: any, from: string, to: string, subject: string, text: string, expectGreeting = true): Promise<void> {
   const read = lineReader(sock).next;
   const write = (cmd: string) => new Promise<void>((res, rej) => sock.write(cmd + '\r\n', (e: any) => (e ? rej(e) : res())));
   const send = async (cmd: string, expect: number) => {
@@ -104,8 +107,10 @@ async function smtpDialogue(sock: any, from: string, to: string, subject: string
     if (code !== expect) throw new Error('SMTP: ' + cmd.split(' ')[0] + ' got ' + code + ' (expected ' + expect + ')');
     return code;
   };
-  const greet = await readResponse(read);
-  if (greet !== 220) throw new Error('SMTP: bad greeting ' + greet);
+  if (expectGreeting) {
+    const greet = await readResponse(read);
+    if (greet !== 220) throw new Error('SMTP: bad greeting ' + greet);
+  }
   await send('EHLO caucasusauto.com', 250);
   await send('AUTH LOGIN', 334);
   await send(btoa(String(process.env.SMTP_USER || '')), 334);
@@ -130,7 +135,7 @@ async function smtpDialogue(sock: any, from: string, to: string, subject: string
 async function smtpSend(from: string, to: string, subject: string, text: string): Promise<void> {
   /* hard deadline: SMTP must finish inside 30 s — on timeout the socket is
      destroyed, all pending reads reject ('connection closed') and the
-     FormSubmit Stage-2 fallback engages */
+     delivery is recorded as failed */
   let socket: any = null;
   const guard = setTimeout(() => { try { socket?.destroy(); } catch { /* noop */ } }, 30_000);
   const connOpts = { host: SMTP_HOST, port: SMTP_PORT };
@@ -154,7 +159,7 @@ async function smtpSend(from: string, to: string, subject: string, text: string)
     });
   }
   try {
-    await smtpDialogue(socket, from, to, subject, text);
+    await smtpDialogue(socket, from, to, subject, text, SMTP_PORT === 465);
   } finally {
     clearTimeout(guard);
     try { socket?.destroy(); } catch { /* already closed */ }

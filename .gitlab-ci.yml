@@ -1,28 +1,87 @@
-
 include:
   - project: root/DevOps
     ref: 'feature/cai-chart-persistence'
     file: 'pipeline-templates/gitlab-ci-frontend-template.yml'
 
+# Three Helm releases of the shared cai chart (>= 0.7.2) per environment:
+#   jirapulse         frontend (static nginx)      host /       values deploy/helm/values*.yaml
+#   jirapulsebackend  backend (Node relay)         host /api    values deploy/helm/backend/
+#   jirapulsevalkey   shared store (Valkey, PVC)   no ingress   values deploy/helm/valkey/
+# Runtime secrets: Vault KV "$VAULT_KV_NAME", key ".env" at TEST_VAULT_PATH /
+# PROD_VAULT_PATH → Kubernetes Secret "jirapulse-env", written by every deploy
+# job (template feature VAULT_ENV_K8S_SECRET). Runbook: DEPLOYMENT.md
 variables:
   INGRESS_HOST_TEST: "jirapulse-test.caucasusauto.com"
   INGRESS_HOST_PRODUCTION: "jirapulse.caucasusauto.com"
-  # Helm overrides for the shared cai chart (persistent state volume).
-  # Needs the DevOps frontend template with HELM_VALUES_FILE support and
-  # cai chart >= 0.7.1 published (local PV support). Per-environment
-  # local volume placement in values-<env>.yaml. Runbook: docs/PERSISTENCE.md
+  # frontend image: docker/frontend/Dockerfile (build context = repo root)
+  DOCKERFILEPATH: "docker/frontend"
   HELM_VALUES_FILE: "deploy/helm/values.yaml"
   HELM_VALUES_FILE_TEST: "deploy/helm/values-test.yaml"
   HELM_VALUES_FILE_PRODUCTION: "deploy/helm/values-production.yaml"
-  CAI_CHART_VERSION: "0.7.1"
+  CAI_CHART_VERSION: "0.7.2"
+  # Vault → Kubernetes Secret (JP_VALKEY_PASSWORD, SMTP_*, EMAIL_FROM,
+  # JP_SEED_ADMIN_TOKEN). The Vault entries must exist before the first deploy.
+  VAULT_ENV_K8S_SECRET: "jirapulse-env"
+  TEST_VAULT_PATH: "test/nodejs/jirapulse"
+  PROD_VAULT_PATH: "prod/nodejs/jirapulse"
 
-# ── Backend test job (k8s container migration, see DEPLOYMENT.md) ─────
-# The backend (cors-relay-node/) runs INSIDE the app container next to
-# nginx; the frontend docker/helm flow above is unchanged. This job runs
-# the full offline test suite on every push and MR — zero npm deps:
+# ── backend image (docker/backend/Dockerfile) ─────────────────────────────
+.backend_build_vars: &backend_build_vars
+  DOCKERFILEPATH: "docker/backend"
+  DOCKER_IMAGE_NAME: "${CI_REGISTRY_IMAGE}/backend:${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHA}"
+
+build_backend_prod:
+  extends: build_prod
+  variables: *backend_build_vars
+
+build_backend_nonprod:
+  extends: build_nonprod
+  variables: *backend_build_vars
+
+# ── backend release (same host, ingress path /api) ────────────────────────
+.backend_deploy_vars: &backend_deploy_vars
+  HELM_RELEASE_NAME: "jirapulse-backend"
+  HELM_IMAGE_REPOSITORY: "${CI_REGISTRY_IMAGE}/backend"
+  HELM_VALUES_FILE: "deploy/helm/backend/values.yaml"
+  HELM_VALUES_FILE_TEST: ""
+  HELM_VALUES_FILE_PRODUCTION: ""
+
+deploy_backend_test:
+  extends: deploy_test
+  variables: *backend_deploy_vars
+
+deploy_backend_production:
+  extends: deploy_production
+  variables: *backend_deploy_vars
+
+# ── shared store release (stateful: always manual, deploy BEFORE the backend) ─
+.valkey_deploy_vars: &valkey_deploy_vars
+  HELM_RELEASE_NAME: "jirapulse-valkey"
+  HELM_IMAGE_REPOSITORY: "public.ecr.aws/valkey/valkey"
+  HELM_IMAGE_TAG: "8.1-alpine"
+  HELM_VALUES_FILE: "deploy/helm/valkey/values.yaml"
+  HELM_VALUES_FILE_TEST: ""
+  HELM_VALUES_FILE_PRODUCTION: ""
+
+deploy_valkey_test:
+  extends: deploy_test
+  variables: *valkey_deploy_vars
+  when: manual
+
+deploy_valkey_production:
+  extends: deploy_production
+  variables: *valkey_deploy_vars
+  when: manual
+
+# ── backend tests: full offline suite + store contract on a real Valkey ───
 backend_tests:
-  image: node:26-bookworm-slim
+  image: node:24-alpine
   stage: build
+  services:
+    - name: public.ecr.aws/valkey/valkey:8.1-alpine
+      alias: valkey
+  variables:
+    JP_TEST_VALKEY_URL: "redis://valkey:6379/15"
   script:
     - node _tests/run-all.ts
   rules:
