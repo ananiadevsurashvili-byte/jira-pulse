@@ -1,9 +1,27 @@
 
 include:
   - project: root/DevOps
-    ref: 'feature/vault'
+    ref: 'feature/cai-chart-persistence'
     file: 'pipeline-templates/gitlab-ci-frontend-template.yml'
 
 variables:
   INGRESS_HOST_TEST: "jirapulse-test.caucasusauto.com"
   INGRESS_HOST_PRODUCTION: "jirapulse.caucasusauto.com"
+  # Helm overrides for the shared cai chart (persistent state volume).
+  # Needs the DevOps frontend template with HELM_VALUES_FILE support and
+  # cai chart >= 0.7.0 published. Runbook: docs/PERSISTENCE.md
+  HELM_VALUES_FILE: "deploy/helm/values.yaml"
+  CAI_CHART_VERSION: "0.7.0"
+
+# ── Backend test job (k8s container migration, see DEPLOYMENT.md) ─────
+# The backend (cors-relay-node/) runs INSIDE the app container next to
+# nginx; the frontend docker/helm flow above is unchanged. This job runs
+# the full offline test suite on every push and MR — zero npm deps:
+backend_tests:
+  image: node:26-bookworm-slim
+  stage: build
+  script:
+    - node _tests/run-all.ts
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'

@@ -25,9 +25,10 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, copyFileSync } from 'node:fs';
+import { readFileSync, copyFileSync, writeFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { tmpdir } from 'node:os';
 import vm from 'node:vm';
 
 import {
@@ -1160,6 +1161,84 @@ async function testOrgMail() {
   assert.equal(noAuth.status, 401, 'mail:status is admin-only');
 }
 
+/* ── k8s-container adapter: the whole backend runs as a Node server ──── */
+async function testNodeContainer() {
+  console.log('\n[11] k8s container — Node relay server: graph, val-free, real smoke, blob, email fallback');
+  const nodeDir = join(ROOT, 'cors-relay-node');
+  for (const f of ['shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'gmail-rest.ts']) {
+    copyFileSync(join(ROOT, 'cors-relay', f), join(nodeDir, f));
+  }
+  /* no Val Town may remain in code (comments aside) */
+  const valPat = /web\.val\.run|esm\.town/;
+  for (const f of ['blob.ts', 'email.ts', 'gmail-rest.ts', 'server.ts', 'shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts']) {
+    const src = readFileSync(join(nodeDir, f), 'utf8');
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1 ');
+    assert.ok(!valPat.test(code), `${f} must not reference Val Town in code`);
+  }
+
+  /* REAL runtime smoke — no mocks: fs-backed storage in a temp dir,
+     fresh state, enforcement absent → fail-closed ON */
+  console.log('  · real smoke — ping/401/CORS through the actual handler (no mocks)');
+  const tmp = mkdtempSync(join(tmpdir(), 'jp-node-data-'));
+  try {
+    const srv: any = await import(pathToFileURL(join(nodeDir, 'server.ts')).href);
+    await srv.initRelay({ dataDir: tmp });
+    const base = 'https://jirapulse-test.caucasusauto.com/api/';
+    const ping = await srv.relayFetch(new Request(base + '?cmd=ping'));
+    assert.equal(ping.status, 200);
+    assert.equal((await ping.json()).ok, true, 'ping ok');
+    const boardAnon = await srv.relayFetch(new Request(base + '?cmd=board&bid=1&mode=light&domain=caucasusauto.atlassian.net'));
+    assert.equal(boardAnon.status, 401, 'fresh container must start fail-closed (enforced)');
+    const pre = await srv.relayFetch(new Request(base, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://jirapulse-test.caucasusauto.com', 'Access-Control-Request-Method': 'POST' },
+    }));
+    assert.ok(!!pre.headers.get('access-control-allow-origin'), 'CORS preflight answered');
+    const blPath = join(nodeDir, 'blob.ts');
+    const bl: any = await import(pathToFileURL(blPath).href);
+    await bl.blob.setJSON('smoke_key', { a: 1, nested: { b: 'two' } });
+    const back = await bl.blob.getJSON('smoke_key');
+    assert.deepEqual(back, { a: 1, nested: { b: 'two' } }, 'blob round-trip');
+    assert.equal(await bl.blob.getJSON('missing_key_xyz'), null, 'missing key → null');
+    writeFileSync(join(tmp, 'missing_key_xyz.json'), 'not-json{{');
+    assert.equal(await bl.blob.getJSON('missing_key_xyz'), null, 'malformed file → null');
+
+    /* email fallback: no mail config, no SMTP env → FormSubmit Stage 2 */
+    console.log('  · email — Gmail-REST/SMTP unconfigured → FormSubmit fallback engages');
+    const savedFetch = (globalThis as any).fetch;
+    const sends: any[] = [];
+    (globalThis as any).fetch = async (input: any, init?: any) => {
+      const url = String(typeof input === 'string' ? input : input.url);
+      if (url.startsWith('https://formsubmit.co/')) {
+        sends.push({ url, body: String(init?.body || '') });
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      throw new Error('unexpected outbound fetch in node smoke: ' + url);
+    };
+    const prevUser = process.env.SMTP_USER, prevPass = process.env.SMTP_PASS;
+    delete process.env.SMTP_USER; delete process.env.SMTP_PASS;
+    try {
+      const start = await srv.relayFetch(new Request(base + '?cmd=auth:email-start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://jirapulse-test.caucasusauto.com' },
+        body: JSON.stringify({ email: 'viewer@caucasusauto.com' }),
+      }));
+      assert.equal(start.status, 200, 'email-start accepted');
+      /* the mailer runs in the background — wait for the fallback call */
+      for (let i = 0; i < 100 && sends.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(sends.length, 1, 'exactly one FormSubmit fallback call');
+      assert.ok(sends[0].body.includes('Your+one-time+access+code') || sends[0].body.includes('one-time access code'),
+        'the fallback email carries the code text');
+    } finally {
+      (globalThis as any).fetch = savedFetch;
+      if (prevUser !== undefined) process.env.SMTP_USER = prevUser;
+      if (prevPass !== undefined) process.env.SMTP_PASS = prevPass;
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 /* ── CF migration: the worker graph parses, links and stays in sync ────
    The Cloudflare deployment (cors-relay-cf/) reuses the SAME four relay
    modules; only the two platform adapters are host-specific. This test
@@ -1171,6 +1250,16 @@ async function testCfGraph() {
   const cfDir = join(ROOT, 'cors-relay-cf');
   for (const f of ['shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'gmail-rest.ts']) {
     copyFileSync(join(ROOT, 'cors-relay', f), join(cfDir, f));
+  }
+  /* no runtime dependency on Val Town may remain in the worker sources
+     (URL or esm.town imports) — comments are allowed, so strip them first */
+  const valPat = /web\.val\.run|esm\.town/;
+  for (const f of ['index.ts', 'blob.ts', 'email.ts', 'gmail-rest.ts', 'shared.ts', 'auth.ts', 'desk.ts', 'relay-source.ts', 'wrangler.jsonc', 'package.json']) {
+    const p = join(cfDir, f);
+    if (!existsSync(p)) continue;   /* packaging files appear with the k8s/CF handover commit */
+    const src = readFileSync(p, 'utf8');
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:'"\\])\/\/[^\n]*/g, '$1 ');
+    assert.ok(!valPat.test(code), `${f} must not reference Val Town (web.val.run / esm.town) in code`);
   }
   const mod: any = await import(pathToFileURL(join(cfDir, 'index.ts')).href);
   assert.ok(mod.default && typeof mod.default.fetch === 'function',
@@ -1201,6 +1290,7 @@ await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30No
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);
 await test('30 Nov round 3 — trusted-IP identity, CSP strictness, no inline scripts', test30NovRound3);
 await test('Org-mail sender — gmail-rest helper + admin mail cmds', testOrgMail);
+await test('k8s container — Node relay server: graph, val-free, real smoke, blob, email fallback', testNodeContainer);
 await test('CF migration — worker graph in sync, parses and links', testCfGraph);
 await test('node --check on all shipped bundles', testSyntax);
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);

@@ -1,0 +1,48 @@
+# JiraPulse overrides for the shared "cai" Helm chart (>= 0.7.0).
+# Applied to every environment by the DevOps frontend template through
+# HELM_VALUES_FILE (see .gitlab-ci.yml); the template's --set flags
+# (image, ingress host, ASPNETCORE_ENVIRONMENT) still take precedence.
+# Persistence runbook (backup/restore/verification): docs/PERSISTENCE.md
+
+# single writer: the relay keeps its state as JSON files (last-writer-wins)
+replicaCount: 1
+autoscaling:
+  enabled: false
+# old pod must release the volume before the new one starts -> never two writers
+strategy:
+  type: Recreate
+
+# nginx-unprivileged runs as uid/gid 101; the Node relay in the same
+# container runs as the same non-root user
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 101
+  runAsGroup: 101
+  fsGroup: 101
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+
+envVars:
+  JP_DATA_DIR: /data/jirapulse
+
+persistence:
+  enabled: true
+  claimName: jirapulse-data
+  storageClass: nfs
+  accessModes:
+    - ReadWriteMany
+  size: 10Gi
+  mountPath: /data/jirapulse
+  # NFS ignores fsGroup for most provisioners: chown once as root (best effort),
+  # then verify uid 101 can write before the app starts
+  volumePermissions:
+    enabled: true
+    owner: "101:101"
+    resources:
+      requests: {cpu: 10m, memory: 16Mi}
+      limits: {memory: 32Mi}
