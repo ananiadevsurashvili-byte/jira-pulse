@@ -78,12 +78,15 @@ lifecycle:
       command: ["sleep", "5"]
 terminationGracePeriodSeconds: 40
 
+# memory: a full-board desk sync ("All time", thousands of rows) aggregates
+# the whole Jira result set in memory before answering (hit 256Mi once and
+# got OOMKilled); 512Mi leaves ~2x headroom for such aggregations.
 resources:
   requests:
     cpu: 50m
-    memory: 64Mi
+    memory: 128Mi
   limits:
-    memory: 256Mi
+    memory: 512Mi
 
 podDisruptionBudget:
   enabled: true
