@@ -267,108 +267,37 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
   const SEARCH_FIELDS = [DESK_FIELDS_BASE, directionFieldId, titleFieldId, slaRespFieldId, slaResFieldId]
     .filter(Boolean).join(',') + (hadViewerAuth ? '' : ',security');
 
-  /* paged search — same shape as handleBoardCmd.searchJql (no changelog here).
-     MAX_TOTAL 8000 with two full re-fetch passes: effectively syncs ALL LOG
-     tasks (currently ~4k, headroom to grow). jqlTotal + truncated report
-     how many issues Jira actually matched, so truncation is visible.
-     (Phase R: raised from 4000 because the real count had reached the cap
-     and the user needs the TRUE total in All-time mode.) */
-  const MAX_TOTAL = 8000;
-  let jqlTotal = 0;
-  let jqlTruncated = false;
-  async function searchJql(jql: string): Promise<any[] | null> {
-    const out: any[] = [];
-    /* start optimistic: /search/jql takes maxResults up to ~1000 — that cuts
-       a full LOG sync from ~40 sequential pages to ~4, which is most of the
-       first-load wait. On 413 the shrink-and-retry below stays safe. */
-    let pageSize = 1000;
-    for (let pass = 0; pass < 4; pass++) {
-      /* pass 1: read the first page just to learn `total` (and honor 413) */
-      out.length = 0;   /* a shrink-retry pass must restart clean */
-      const qp0 = new URLSearchParams();
-      qp0.set('jql', jql);
-      qp0.set('fields', SEARCH_FIELDS);
-      qp0.set('maxResults', String(pageSize));
-      let firstPage: any;
-      try {
-        const resp = await get(`/rest/api/3/search/jql?${qp0.toString()}`);
-        if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
-        if (resp.status === 410 || resp.status === 400) return null;
-        if (!resp.ok) return null;
-        firstPage = await resp.json();
-      } catch { return null; }
-      if (typeof firstPage.total === 'number') jqlTotal = firstPage.total;
-      if (Array.isArray(firstPage.issues)) out.push(...firstPage.issues);
-      let nextPageToken: string | null = firstPage.nextPageToken || null;
-      while (nextPageToken && out.length < MAX_TOTAL) {
-        const qp = new URLSearchParams();
-        qp.set('jql', jql);
-        qp.set('fields', SEARCH_FIELDS);
-        qp.set('maxResults', String(pageSize));
-        qp.set('nextPageToken', nextPageToken);
-        let resp: Response;
-        try { resp = await get(`/rest/api/3/search/jql?${qp.toString()}`); } catch { return null; }
-        if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
-        if (resp.status === 410 || resp.status === 400) return null;
-        if (!resp.ok) return null;
-        let page: any;
-        try { page = await resp.json(); } catch { return null; }
-        if (typeof page.total === 'number') jqlTotal = page.total;
-        if (Array.isArray(page.issues)) out.push(...page.issues);
-        if (page.isLast === true || !page.nextPageToken) break;
-        nextPageToken = page.nextPageToken;
-      }
-      jqlTruncated = out.length < (jqlTotal || out.length) || out.length >= MAX_TOTAL;
-      return out.slice(0, MAX_TOTAL);
-    }
-    return null;
-  }
-
-  /* period window narrows the JQL itself — Jira only returns (and we only
-     download) the issues inside the requested range.
-     NOTE: this Jira instance's `created` comparisons only match with plain
-     date strings ("2026-09-10") — a full ISO stamp with ".000+0400" silently
-     matches NOTHING even though the query returns 200. So we normalize the
-     incoming ISO stamps to date-only bounds: from = inclusive day, to =
-     exclusive next-day (`created < "yyyy-mm-dd"` covers the whole end day). */
-  const periodParts: string[] = [];
-  if (fromQ) periodParts.push(`created >= "${fromQ.slice(0, 10)}"`);
-  if (toQ) {
-    /* bump the end date by one day so the entire "to" day is included */
-    const dEnd = new Date(toQ.slice(0, 10) + 'T00:00:00Z');
-    dEnd.setUTCDate(dEnd.getUTCDate() + 1);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const nextDay = `${dEnd.getUTCFullYear()}-${pad(dEnd.getUTCMonth() + 1)}-${pad(dEnd.getUTCDate())}`;
-    periodParts.push(`created < "${nextDay}"`);
-  }
-  const periodJql = periodParts.length ? ' AND ' + periodParts.join(' AND ') : '';
-
-  const jql = `project in ("${project}") AND (labels is EMPTY OR labels NOT IN ("${DESK_EXCLUDE_LABEL}"))${periodJql} ORDER BY created DESC`;
-  let issues = await searchJql(jql);
-  if (!issues) return json({ error: 'could not load project issues from Jira' }, 502);
-
-  /* server-side re-filter: JQL NOT IN on multi-value fields can still match
-     issues that carry the excluded label among others */
-  issues = issues.filter((i) => !((i.fields?.labels || []) as string[])
-    .some((l: unknown) => String(l).toLowerCase() === DESK_EXCLUDE_LABEL.toLowerCase()));
-
-  /* anonymous viewers must not see security-restricted issues (same rule as
-     handleBoardCmd; logged-in viewers keep their own Jira scope) */
-  if (!hadViewerAuth) {
-    issues = issues.filter((i) => i?.fields?.security == null);
-  }
-
-  /* slim comments: keep only the LAST 10 public ones per issue, flattened
-     to plain text — keeps the payload small (description ADF is already
-     dropped by the API when "comment" is requested as a list of bodies).
-     Internal notes (Jira "internal" flag / JSM jsdPublic=false) are dropped
-     server-side: this payload goes to the public page, so those must never
-     leave the relay. 10 instead of 3: the task-list comments column reads
-     ONLY this payload, so an earlier comment that carries inline images
-     (e.g. a 6th comment holding screenshots) must still be shipped. */
-  const DESK_COMMENTS_MAX = 10;
-  for (const iss of issues) {
-    const comments = iss.fields?.comment?.comments;
+  /* ── per-page slimming (memory rest: the "All time" OOM fix) ────────────
+     The pagination loop converts EVERY page into the final desk rows the
+     moment it arrives, so the raw Jira material (description ADF, raw
+     comment objects, avatar/self links) is released page by page instead
+     of accumulating across the whole sync. A full-project sync then peaks
+     at a fraction of its old memory footprint while the wire format stays
+     byte-identical. Returns null to DROP an issue — the exact same
+     filters that used to run only after the full download:
+       - issues that survive the JQL NOT IN re-filter with the desk-
+         internal label (multi-value edge semantics)
+       - security-restricted issues (anonymous reads only) */
+  const DESK_COMMENTS_MAX = 10;   /* public comments kept per issue (see below) */
+  function slimDeskIssue(iss: any): any | null {
+    if (!iss || typeof iss !== 'object') return null;
+    /* server-side re-filter: JQL NOT IN on multi-value fields can still
+       match issues that carry the excluded label among others */
+    if (((iss.fields?.labels || []) as string[])
+      .some((l: unknown) => String(l).toLowerCase() === DESK_EXCLUDE_LABEL.toLowerCase())) return null;
+    /* anonymous viewers must not see security-restricted issues (same rule
+       as handleBoardCmd; logged-in viewers keep their own Jira scope) */
+    if (!hadViewerAuth && iss?.fields?.security != null) return null;
+    const f = iss.fields || {};
+    /* slim comments: keep only the LAST 10 public ones per issue, flattened
+       to plain text — keeps the payload small (description ADF is already
+       dropped by the API when "comment" is requested as a list of bodies).
+       Internal notes (Jira "internal" flag / JSM jsdPublic=false) are dropped
+       server-side: this payload goes to the public page, so those must never
+       leave the relay. 10 instead of 3: the task-list comments column reads
+       ONLY this payload, so an earlier comment that carries inline images
+       (e.g. a 6th comment holding screenshots) must still be shipped. */
+    const comments = f?.comment?.comments;
     if (Array.isArray(comments) && comments.length) {
       /* idx = the comment's position in Jira's FULL comment list —
          deskAttach reports comment attachments against the full list, so
@@ -380,7 +309,7 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
            restrictions (group/role) count as restricted too, not just the
            JSM internal flag. Public-only comments may leave the relay. */
         .filter(({ c }) => commentIsPublic(c));
-      iss.fields.comment = visible.slice(-DESK_COMMENTS_MAX).map(({ c, i }) => ({
+      f.comment = visible.slice(-DESK_COMMENTS_MAX).map(({ c, i }) => ({
         idx: i,
         author: String(c?.author?.displayName || ''),
         created: String(c?.created || ''),
@@ -390,27 +319,23 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
            inline images under THIS comment (same as the detail path) */
         media: adfMediaNodes(c?.body),
       }));
-      if (!iss.fields.comment.length) delete iss.fields.comment;
+      if (!f.comment.length) delete f.comment;
     } else {
-      delete iss.fields.comment;
+      delete f.comment;
     }
-  }
-
-  /* ── slim the wire format (big download win) ──
-     The viewer only reads: key, summary, status.name, created, updated,
-     assignee.displayName, reporter.displayName, labels, the direction
-     custom field, description (plain text) and comment. Everything else
-     per issue (expand, self, id, avatar URLs inside users, the direction
-     object's self/id links, per-comment created string, ADF document)
-     was dead weight — ADF alone is hundreds of bytes per issue when the
-     client's own renderer already handles plain text fine. */
-  const slimIssues = issues.map((iss: any) => {
-    const f = iss.fields || {};
+    /* ── slim the wire format (big download win) ──
+       The viewer only reads: key, summary, status.name, created, updated,
+       assignee.displayName, reporter.displayName, labels, the direction
+       custom field, description (plain text) and comment. Everything else
+       per issue (expand, self, id, avatar URLs inside users, the direction
+       object's self/id links, per-comment created string, ADF document)
+       was dead weight — ADF alone is hundreds of bytes per issue when the
+       client's own renderer already handles plain text fine. */
     const directionVal = directionFieldId ? f[directionFieldId] : undefined;
     const dirTxt = directionVal && typeof directionVal === 'object'
       ? [directionVal.value, directionVal.child?.value].filter(Boolean).join(' / ')
       : (directionVal == null ? '' : String(directionVal));
-    const out: any = {
+    const row: any = {
       key: String(iss.key || ''),
       fields: {
         summary: String(f.summary || ''),
@@ -442,33 +367,127 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
       },
     };
     if (directionFieldId) {
-      out.fields[directionFieldId] = dirTxt;   /* plain text — lgNormCustom passes strings through */
+      row.fields[directionFieldId] = dirTxt;   /* plain text — lgNormCustom passes strings through */
     }
     if (f.description != null) {
-      out.fields.description = adfToText(f.description);  /* plain text; client renders both */
+      row.fields.description = adfToText(f.description);  /* plain text; client renders both */
     }
     /* ordered description media (media UUID + alt filename) — the client
        paints one placeholder slot per 📷 marker in the description text
        and slots the matching ?cmd=deskAttach attachment into each */
-    out.fields.descMedia = adfMediaNodes(f.description);
-    return out;
-  });
-  issues = null as any;   /* let the raw ADF copy be GC-able before stringifying */
+    row.fields.descMedia = adfMediaNodes(f.description);
+    return row;
+  }
+
+  /* paged search — same shape as handleBoardCmd.searchJql (no changelog here).
+     MAX_TOTAL 8000 with two full re-fetch passes: effectively syncs ALL LOG
+     tasks (currently ~4k, headroom to grow). jqlTotal + truncated report
+     how many issues Jira actually matched, so truncation is visible.
+     (Phase R: raised from 4000 because the real count had reached the cap
+     and the user needs the TRUE total in All-time mode.) */
+  const MAX_TOTAL = 8000;
+  let jqlTotal = 0;
+  let jqlTruncated = false;
+  async function searchJql(jql: string): Promise<any[] | null> {
+    const out: any[] = [];
+    /* start optimistic: /search/jql takes maxResults up to ~1000 — that cuts
+       a full LOG sync from ~40 sequential pages to ~4, which is most of the
+       first-load wait. On 413 the shrink-and-retry below stays safe. */
+    let pageSize = 1000;
+    for (let pass = 0; pass < 4; pass++) {
+      /* pass 1: read the first page just to learn `total` (and honor 413) */
+      out.length = 0;   /* a shrink-retry pass must restart clean */
+      const qp0 = new URLSearchParams();
+      qp0.set('jql', jql);
+      qp0.set('fields', SEARCH_FIELDS);
+      qp0.set('maxResults', String(pageSize));
+      let firstPage: any;
+      try {
+        const resp = await get(`/rest/api/3/search/jql?${qp0.toString()}`);
+        if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
+        if (resp.status === 410 || resp.status === 400) return null;
+        if (!resp.ok) return null;
+        firstPage = await resp.json();
+      } catch { return null; }
+      if (typeof firstPage.total === 'number') jqlTotal = firstPage.total;
+      /* per-page slimming: raw material dies HERE — out[] only ever holds
+         the final desk rows (see slimDeskIssue above) */
+      for (const raw of (Array.isArray(firstPage.issues) ? firstPage.issues : [])) {
+        const row = slimDeskIssue(raw);
+        if (row) out.push(row);
+      }
+      let nextPageToken: string | null = firstPage.nextPageToken || null;
+      while (nextPageToken && out.length < MAX_TOTAL) {
+        const qp = new URLSearchParams();
+        qp.set('jql', jql);
+        qp.set('fields', SEARCH_FIELDS);
+        qp.set('maxResults', String(pageSize));
+        qp.set('nextPageToken', nextPageToken);
+        let resp: Response;
+        try { resp = await get(`/rest/api/3/search/jql?${qp.toString()}`); } catch { return null; }
+        if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
+        if (resp.status === 410 || resp.status === 400) return null;
+        if (!resp.ok) return null;
+        let page: any;
+        try { page = await resp.json(); } catch { return null; }
+        if (typeof page.total === 'number') jqlTotal = page.total;
+        /* per-page slimming: raw material dies HERE, same as the first page */
+        for (const raw of (Array.isArray(page.issues) ? page.issues : [])) {
+          const row = slimDeskIssue(raw);
+          if (row) out.push(row);
+        }
+        if (page.isLast === true || !page.nextPageToken) break;
+        nextPageToken = page.nextPageToken;
+      }
+      jqlTruncated = out.length < (jqlTotal || out.length) || out.length >= MAX_TOTAL;
+      return out.slice(0, MAX_TOTAL);
+    }
+    return null;
+  }
+
+  /* period window narrows the JQL itself — Jira only returns (and we only
+     download) the issues inside the requested range.
+     NOTE: this Jira instance's `created` comparisons only match with plain
+     date strings ("2026-09-10") — a full ISO stamp with ".000+0400" silently
+     matches NOTHING even though the query returns 200. So we normalize the
+     incoming ISO stamps to date-only bounds: from = inclusive day, to =
+     exclusive next-day (`created < "yyyy-mm-dd"` covers the whole end day). */
+  const periodParts: string[] = [];
+  if (fromQ) periodParts.push(`created >= "${fromQ.slice(0, 10)}"`);
+  if (toQ) {
+    /* bump the end date by one day so the entire "to" day is included */
+    const dEnd = new Date(toQ.slice(0, 10) + 'T00:00:00Z');
+    dEnd.setUTCDate(dEnd.getUTCDate() + 1);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const nextDay = `${dEnd.getUTCFullYear()}-${pad(dEnd.getUTCMonth() + 1)}-${pad(dEnd.getUTCDate())}`;
+    periodParts.push(`created < "${nextDay}"`);
+  }
+  const periodJql = periodParts.length ? ' AND ' + periodParts.join(' AND ') : '';
+
+  const jql = `project in ("${project}") AND (labels is EMPTY OR labels NOT IN ("${DESK_EXCLUDE_LABEL}"))${periodJql} ORDER BY created DESC`;
+  const issues = await searchJql(jql);
+  if (!issues) return json({ error: 'could not load project issues from Jira' }, 502);
+
+  /* `issues` is already the FINAL slim rows — the per-page slimming above
+     runs the label/security re-filters and the last-10-public-comments pass
+     on every page THE MOMENT it arrives, so no raw material survives the
+     pagination loop (the old post-download filters + full second copy were
+     removed with them). */
 
   const result: any = {
     ok: true,
     cmd: 'desk',
     project,
-    count: slimIssues.length,
-    jqlTotal: jqlTotal || slimIssues.length,
-    truncated: jqlTruncated || jqlTotal > slimIssues.length,
+    count: issues.length,
+    jqlTotal: jqlTotal || issues.length,
+    truncated: jqlTruncated || jqlTotal > issues.length,
     fetchedAt: Date.now(),
     period: { from: fromQ || null, to: toQ || null },
     fieldIds: { direction: directionFieldId || null, title: titleFieldId || null },
     fieldNames: { direction: directionFieldName, title: titleFieldName },
     slaFieldIds: { resp: slaRespFieldId || null, res: slaResFieldId || null },
     titleCandidates,
-    issues: slimIssues,
+    issues,
   };
 
   /* publish the finished payload to the short-TTL blob cache (best-effort).
