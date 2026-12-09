@@ -541,6 +541,37 @@ async function testDeskHardFailDetail() {
   const body = await res.json();
   assert.equal(body.detail, 'HTTP 400', '502 body names the failing upstream status (secret-free)');
 }
+
+async function testDeskCoalesce() {
+  console.log('\n[5d] desk thundering-herd — 3 parallel anon syncs collapse into ONE Jira sync');
+  resetState();
+  seedStandardWorld();
+  upstream.routes.set('test.atlassian.net/rest/api/3/field', () => ({ status: 200, json: [] }));
+  let searchCalls = 0;
+  upstream.routes.set('test.atlassian.net/rest/api/3/search/jql', async () => {
+    searchCalls++;
+    if (searchCalls === 1) {
+      /* keep the FIRST page suspended so the other two parallel callers
+         reach the single-flight gate while the winner is mid-sync */
+      await new Promise((r2) => setTimeout(r2, 150));
+    }
+    return { status: 200, json: { issues: [], total: 0, isLast: true } };
+  });
+  const three = await Promise.all([
+    handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net'),
+    handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net'),
+    handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net'),
+  ]);
+  for (const res of three) {
+    assert.equal(res.status, 200, 'all parallel viewers must get 200');
+  }
+  const bodies = [];
+  for (const res of three) bodies.push(await res.json());
+  assert.equal(searchCalls, 1, 'parallel All-time viewers must share ONE Jira search, not three (calls=' + searchCalls + ')');
+  assert.ok(bodies[0].ok === true, 'winner payload ok');
+  assert.ok(bodies[1].cached === true && bodies[2].cached === true, 'joiners arrive via the single-flight gate');
+  assert.ok(bodies[1].ok === true && bodies[2].ok === true, 'joiner payloads ok');
+}
 /* ════════════════════════ 6. Phase 4 ═════════════════════════════════ */
 async function testPhase4() {
   console.log('\n[6] Phase 4 — rate-limit identity, timeouts, headers, SRI');
@@ -1466,6 +1497,7 @@ await test('Phase 2 — backend sessions (Google verify, email codes, gates)', t
 await test('Phase 3 — cache partitioning, fail-closed allowlist, desk denial', testPhase3);
 await test('Desk self-heal — transient upstream 503 retried once, then 200', testDeskSelfHealRetry);
 await test('Desk self-heal — hard upstream 400 → 502 with diagnosable detail', testDeskHardFailDetail);
+await test('Desk thundering-herd — parallel anon syncs coalesce into one', testDeskCoalesce);
 await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4);
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);

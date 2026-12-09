@@ -123,7 +123,9 @@ export function makeUpstreamMock(): UpstreamMock {
     const key = u.host + u.pathname;
     const route = routes.get(key) || routes.get(u.host + u.pathname.replace(/\?.*$/, ''));
     if (route) {
-      const r = route(u, call);
+      const r0 = (route as any)(u, call);
+      /* handlers may be async (a thenable) — used to simulate slow upstreams */
+      const r = (r0 && typeof r0.then === 'function') ? await r0 : r0;
       return jsonRes(r.status, r.json);
     }
     return jsonRes(404, { error: 'no mock route for ' + key });

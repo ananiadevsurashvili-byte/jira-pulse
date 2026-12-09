@@ -43,6 +43,22 @@ export async function deskProjects(): Promise<Set<string>> {
 export function resetDeskProjectsCache(): void {
   _deskExtra = { set: new Set(), freshUntil: 0 };
 }
+/* ── single-flight map (thundering-herd guard) ──────────────────────────
+   While one Jira desk sync for a given project+window is RUNNING, every
+   other org viewer asking for the SAME window joins it (the first caller
+   settles this promise when its payload is ready) instead of starting
+   their own parallel full download. Without this, 30 simultaneous
+   "All time" clicks meant up to 30 parallel ~6-page Jira searches — the
+   exact recipe for rate-limit storms + a relay memory stampede. The map
+   cleans itself: the winner deletes its entry; the settle callbacks also
+   delete on everything else; and an expiry timeout even removes an entry
+   whose sync crashed without settling (worst legit sync = 4 pages ×
+   2 attempts × 45s, so 150s is an unambiguous zombie). */
+const DESK_FLIGHT_MAX_MS = 150_000;
+export const deskInFlight = new Map<string, Promise<any>>();
+function deskFlightExpiry(key: string): ReturnType<typeof setTimeout> {
+  return setTimeout(() => { deskInFlight.delete(key); }, DESK_FLIGHT_MAX_MS);
+}
 /* ADF (Atlassian Document Format) body → plain text, one line per block.
    media/mediaInline/mediaSingle nodes emit the SAME " 📷 " marker the
    in-app renderer (jpAdfText) emits, so the desk-payload path can paint
@@ -246,6 +262,32 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
     }
     throw new Error('unreachable upstream retry loop');
   };
+
+  /* ── single-flight coalescing ──────────────────────────────────────────
+     If a sync for THIS desk key is already running, join it instead of
+     stampeding Jira with another full download. Viewer-cred requests are
+     exempt on purpose: they read that one viewer's personal Jira scope,
+     which must never feed (or be fed by) the shared tier. */
+  let flight: { promise: Promise<any>; settle: (v: any) => void; fail: (e: unknown) => void } | null = null;
+  if (!hadViewerAuth) {
+    const already = deskInFlight.get(deskKey);
+    if (already) {
+      try {
+        const shared = await already;
+        /* same fresh payload the winner just built — everyone served */
+        return json({ ...shared.data, cached: true, cacheAge: Date.now() - shared.ts });
+      } catch { /* the shared sync failed — try our own below */ }
+    }
+    let settle!: (v: any) => void;
+    let fail!: (e: unknown) => void;
+    const promise = new Promise<any>((res, rej) => { settle = res; fail = rej; });
+    promise.catch(() => { /* no unhandled rejection when nobody waits */ });
+    const onSettled = () => { if (deskInFlight.get(deskKey) === promise) deskInFlight.delete(deskKey); clearTimeout(flightExpiry); };
+    const flightExpiry = deskFlightExpiry(deskKey);
+    promise.then(onSettled, onSettled);
+    flight = { promise, settle, fail };
+    deskInFlight.set(deskKey, promise);
+  }
 
   /* ── custom field discovery: "Logistics direction" + "Title" ──
      (ids differ per instance; overridable via query params) */
@@ -503,6 +545,12 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
   const jql = `project in ("${project}") AND (labels is EMPTY OR labels NOT IN ("${DESK_EXCLUDE_LABEL}"))${periodJql} ORDER BY created DESC`;
   const issues = await searchJql(jql);
   if (!issues) {
+    /* free the herd: followers must not wait on a dead sync */
+    if (flight) {
+      deskInFlight.delete(deskKey);
+      flight.fail(new Error(jqlLastErr || 'jira sync failed'));
+      flight = null;
+    }
     return json({
       error: 'could not load project issues from Jira',
       detail: jqlLastErr || upstreamNote || 'upstream unavailable',
@@ -530,6 +578,14 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
     titleCandidates,
     issues,
   };
+
+  /* release the herd: everyone who joined this sync gets the same payload */
+  if (flight) {
+    const shared = { ts: Date.now(), data: result };
+    deskInFlight.delete(deskKey);
+    flight.settle(shared);
+    flight = null;
+  }
 
   /* publish the finished payload to the short-TTL blob cache (best-effort).
      Only stored-cred fetches may feed the SHARED cache — a viewer-cred sync
