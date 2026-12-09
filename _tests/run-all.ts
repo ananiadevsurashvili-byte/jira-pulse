@@ -512,6 +512,35 @@ async function testPhase3() {
   assert.equal(deskRes.status, 200);
 }
 
+/* ══════════════ 5b. desk upstream self-heal (relay 502 incident) ══════ */
+async function testDeskSelfHealRetry() {
+  console.log('\n[5b] desk upstream self-heal — transient 503 retried once, then OK');
+  resetState();
+  seedStandardWorld();
+  let searchCalls = 0;
+  upstream.routes.set('test.atlassian.net/rest/api/3/search/jql', () => {
+    searchCalls++;
+    if (searchCalls === 1) return { status: 503, json: { message: 'burst' } };
+    /* the retry must re-read the same page and succeed */
+    return { status: 200, json: { issues: [], total: 0, isLast: true } };
+  });
+  const res = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
+  assert.equal(res.status, 200, 'one transient 503 must be swallowed by the one-shot server retry');
+  assert.ok(searchCalls >= 2, 'the /search/jql call must actually have been retried (calls=' + searchCalls + ')');
+}
+
+async function testDeskHardFailDetail() {
+  console.log('\n[5c] desk hard upstream failure — 502 carries a diagnosable detail');
+  resetState();
+  seedStandardWorld();
+  upstream.routes.set('test.atlassian.net/rest/api/3/search/jql', () => ({
+    status: 400, json: { message: 'bad jql' },
+  }));
+  const res = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
+  assert.equal(res.status, 502, 'a hard client-error upstream stays a 502');
+  const body = await res.json();
+  assert.equal(body.detail, 'HTTP 400', '502 body names the failing upstream status (secret-free)');
+}
 /* ════════════════════════ 6. Phase 4 ═════════════════════════════════ */
 async function testPhase4() {
   console.log('\n[6] Phase 4 — rate-limit identity, timeouts, headers, SRI');
@@ -1435,6 +1464,8 @@ await test('Phase 1.2 — Regression B: shared conn-store legacy migration', tes
 await test('Phase 1.3 — publish-admin token kept out of localStorage', testPhase13);
 await test('Phase 2 — backend sessions (Google verify, email codes, gates)', testPhase2);
 await test('Phase 3 — cache partitioning, fail-closed allowlist, desk denial', testPhase3);
+await test('Desk self-heal — transient upstream 503 retried once, then 200', testDeskSelfHealRetry);
+await test('Desk self-heal — hard upstream 400 → 502 with diagnosable detail', testDeskHardFailDetail);
 await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4);
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);

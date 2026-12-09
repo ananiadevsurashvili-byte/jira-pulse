@@ -965,14 +965,31 @@ async function lgFetchDeskForce(force = false, opts = {}) {
   if (typeof opts.signalCb === 'function') {
     try { opts.signalCb(controller); } catch (_) {}
   }
-  const timer = setTimeout(() => controller.abort(), 40000);
+  let timer = setTimeout(() => controller.abort(), 40000);
   try {
-    const res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
+    /* one quiet auto-retry when the relay answers 502/503/504: the relay
+       already retries Jira once server-side, so a transient error reaching
+       the browser is rare — but when it does, the immediate retry usually
+       lands a hot cache or a recovered upstream. */
+    let res = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        clearTimeout(timer);
+        if (controller.signal.aborted) break;   /* user navigated away */
+        timer = setTimeout(() => controller.abort(), 40000);
+      }
+      res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
+      if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) continue;
+      break;
+    }
+    if (!res) throw new Error('Desk fetch aborted');
     let data = null;
     const text = await res.text();
     try { data = JSON.parse(text); } catch (_) { /* non-json */ }
     if (!res.ok) {
-      const err = new Error((data && (data.error || data.detail)) || `Desk fetch failed (HTTP ${res.status})`);
+      const baseErr = (data && (data.error || data.detail)) || `Desk fetch failed (HTTP ${res.status})`;
+      const err = new Error(baseErr + (data && data.detail && data.detail !== baseErr ? ' · ' + data.detail : ''));
       err.status = res.status;
       throw err;
     }

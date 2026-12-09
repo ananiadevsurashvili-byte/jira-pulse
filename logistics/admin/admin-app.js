@@ -883,12 +883,31 @@ async function admFetchDesk(force) {
   const domain = PUBLISH_DOMAIN;
   const ctrl = new AbortController();
   _admAbort = ctrl;
-  const timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 40000);
+  let timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 40000);
   try {
     const url = PUB_RELAY + '?cmd=desk&project=' + DESK_PROJECT + '&domain=' + encodeURIComponent(domain);
-    const r = await fetch(url, { signal: ctrl.signal, headers: window.JPSession ? JPSession.headers() : {} });
-    if (!r.ok) throw new Error('relay ' + r.status);
-    const data = await r.json();
+    /* one quiet auto-retry when the relay answers 502/503/504 (the relay
+       itself already retries Jira once server-side). The 40s budget is
+       reset for the second attempt. */
+    let r = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        clearTimeout(timer);
+        if (ctrl.signal.aborted) break;   /* user navigated away */
+        timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 40000);
+      }
+      r = await fetch(url, { signal: ctrl.signal, headers: window.JPSession ? JPSession.headers() : {} });
+      if (attempt === 0 && (r.status === 502 || r.status === 503 || r.status === 504)) continue;
+      break;
+    }
+    const text = r ? await r.text() : '';
+    let data = null;
+    try { data = JSON.parse(text); } catch (e) { /* non-json */ }
+    if (!r || !r.ok) {
+      throw new Error('relay ' + (r ? r.status : 'abort') +
+        (data && (data.error || data.detail) ? ' — ' + (data.error || data.detail) : ''));
+    }
     if (!data || !data.ok) throw new Error('bad relay response');
     _admCache = { at: Date.now(), data };
     if (data.fieldIds) {

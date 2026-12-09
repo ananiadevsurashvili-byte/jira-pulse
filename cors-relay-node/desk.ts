@@ -215,11 +215,36 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
     'Accept': 'application/json',
     'User-Agent': 'JiraPulse-Relay/1.0',
   };
+  /* one warm retry for TRANSIENT upstream failures (429 / 5xx / network
+     drops). Bounded: a single extra attempt per request after a short
+     pause. Until this, ONE bad page in a multi-page sync surfaced to
+     viewers as a hard "relay 502" even though Jira was fine a second
+     later. True client errors (400/403/404/410) and 413 (shrink-and-
+     retry, handled in searchJql) are deliberately NOT retried here. */
+  let upstreamNote = '';
   const get = async (path: string): Promise<Response> => {
-    return await fetch(base + path, {
-      method: 'GET', headers: jh, redirect: 'follow',
-      signal: AbortSignal.timeout(45_000),   /* Phase 4.1: no upstream hang */
-    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt === 1) await new Promise((r) => setTimeout(r, 700));
+      let resp: Response;
+      try {
+        resp = await fetch(base + path, {
+          method: 'GET', headers: jh, redirect: 'follow',
+          signal: AbortSignal.timeout(45_000),   /* Phase 4.1: no upstream hang */
+        });
+      } catch (e) {
+        upstreamNote = 'fetch failed (' + (e?.name || 'error') + ')';
+        if (attempt === 0) continue;   /* one warm retry */
+        throw e;
+      }
+      if (attempt === 0 &&
+          (resp.status === 429 || resp.status === 500 ||
+           resp.status === 502 || resp.status === 503 || resp.status === 504)) {
+        upstreamNote = 'transient HTTP ' + resp.status;
+        continue;                       /* one warm retry */
+      }
+      return resp;
+    }
+    throw new Error('unreachable upstream retry loop');
   };
 
   /* ── custom field discovery: "Logistics direction" + "Title" ──
@@ -388,6 +413,10 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
   const MAX_TOTAL = 8000;
   let jqlTotal = 0;
   let jqlTruncated = false;
+  /* human-readable (secret-free) reason for the last failure — surfaced in
+     the 502 body so a "could not load" incident says WHY (e.g. "HTTP 429
+     after transient HTTP 429") instead of a bare wall of 502s */
+  let jqlLastErr = '';
   async function searchJql(jql: string): Promise<any[] | null> {
     const out: any[] = [];
     /* start optimistic: /search/jql takes maxResults up to ~1000 — that cuts
@@ -397,6 +426,7 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
     for (let pass = 0; pass < 4; pass++) {
       /* pass 1: read the first page just to learn `total` (and honor 413) */
       out.length = 0;   /* a shrink-retry pass must restart clean */
+      jqlLastErr = '';
       const qp0 = new URLSearchParams();
       qp0.set('jql', jql);
       qp0.set('fields', SEARCH_FIELDS);
@@ -405,10 +435,13 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
       try {
         const resp = await get(`/rest/api/3/search/jql?${qp0.toString()}`);
         if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
-        if (resp.status === 410 || resp.status === 400) return null;
-        if (!resp.ok) return null;
+        if (resp.status === 410 || resp.status === 400) { jqlLastErr = 'HTTP ' + resp.status; return null; }
+        if (!resp.ok) { jqlLastErr = 'HTTP ' + resp.status + (upstreamNote ? ' after ' + upstreamNote : ''); return null; }
         firstPage = await resp.json();
-      } catch { return null; }
+      } catch (e) {
+        jqlLastErr = 'timeout/network (' + (e?.name || 'error') + ')' + (upstreamNote ? ' after ' + upstreamNote : '');
+        return null;
+      }
       if (typeof firstPage.total === 'number') jqlTotal = firstPage.total;
       /* per-page slimming: raw material dies HERE — out[] only ever holds
          the final desk rows (see slimDeskIssue above) */
@@ -424,12 +457,15 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
         qp.set('maxResults', String(pageSize));
         qp.set('nextPageToken', nextPageToken);
         let resp: Response;
-        try { resp = await get(`/rest/api/3/search/jql?${qp.toString()}`); } catch { return null; }
+        try { resp = await get(`/rest/api/3/search/jql?${qp.toString()}`); } catch (e) {
+          jqlLastErr = 'timeout/network (' + (e?.name || 'error') + ')' + (upstreamNote ? ' after ' + upstreamNote : '');
+          return null;
+        }
         if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
-        if (resp.status === 410 || resp.status === 400) return null;
-        if (!resp.ok) return null;
+        if (resp.status === 410 || resp.status === 400) { jqlLastErr = 'HTTP ' + resp.status; return null; }
+        if (!resp.ok) { jqlLastErr = 'HTTP ' + resp.status + (upstreamNote ? ' after ' + upstreamNote : ''); return null; }
         let page: any;
-        try { page = await resp.json(); } catch { return null; }
+        try { page = await resp.json(); } catch { jqlLastErr = 'bad JSON payload'; return null; }
         if (typeof page.total === 'number') jqlTotal = page.total;
         /* per-page slimming: raw material dies HERE, same as the first page */
         for (const raw of (Array.isArray(page.issues) ? page.issues : [])) {
@@ -466,7 +502,12 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
 
   const jql = `project in ("${project}") AND (labels is EMPTY OR labels NOT IN ("${DESK_EXCLUDE_LABEL}"))${periodJql} ORDER BY created DESC`;
   const issues = await searchJql(jql);
-  if (!issues) return json({ error: 'could not load project issues from Jira' }, 502);
+  if (!issues) {
+    return json({
+      error: 'could not load project issues from Jira',
+      detail: jqlLastErr || upstreamNote || 'upstream unavailable',
+    }, 502);
+  }
 
   /* `issues` is already the FINAL slim rows — the per-page slimming above
      runs the label/security re-filters and the last-10-public-comments pass
