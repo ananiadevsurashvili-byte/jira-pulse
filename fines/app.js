@@ -901,6 +901,18 @@ function lgPeriodRange(kind, ref = new Date()) {
   };
 }
 
+/* lgIsoStamp output (yyyy-MM-ddTHH:mm:ss.SSS±hhmm) → epoch ms. The strict
+   ISO parse accepts ±HH:mm only, so some engines reject the compact ±hhmm
+   offset — the component fallback keeps the calendar prefill working
+   everywhere (lgIsoStamp always builds from local-time Dates, so reading
+   the date components back as local time reproduces the same instant). */
+function lgIsoMs(stamp) {
+  const ms = Date.parse(stamp);
+  if (!Number.isNaN(ms)) return ms;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T/.exec(String(stamp || ''));
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]).getTime() : null;
+}
+
 /* persist the chosen kind (custom ranges also persist their dates) */
 function lgSavePeriod() {
   try {
@@ -980,16 +992,39 @@ async function lgFetchDeskForce(force = false, opts = {}) {
     (known?.direction ? '&directionField=' + encodeURIComponent(known.direction) : '') +
     (known?.title ? '&titleField=' + encodeURIComponent(known.title) : '');
   const headers = Object.assign({ 'Accept': 'application/json' }, window.JPSession ? JPSession.headers() : {});
-  if (conn) headers['Authorization'] = 'Basic ' + btoa(conn.email + ':' + conn.token);
+  /* Intentionally NO viewer Authorization header here (11 Dec "still same
+     error" fix): a personal Basic header would route this call to the
+     viewer-cred tier, which bypasses the relay's shared desk cache,
+     single-flight coalescing and stale-serve — i.e. every fix that makes
+     long windows work. Without it the relay uses the admin's stored
+     read-only org credentials, so ALL viewers share ONE cache slot and
+     get instant answers (or coalesce into one live sync). Personal
+     credentials stay in use for per-issue detail calls (attachments/SLA). */
   const controller = new AbortController();
   if (typeof opts.signalCb === 'function') {
     try { opts.signalCb(controller); } catch (_) {}
   }
-  /* All-time syncs get a bigger browser budget than bounded windows —
-     the relay answers cached All-time instantly, so this only matters
-     for the rare cold/no-cache case (11 Dec "aborted at 40s" incident). */
+  /* Long windows are the heaviest Jira requests the desk makes (thousands
+     of rows over several pages, vulnerable to Jira's slow hours). All-time
+     AND any window wider than a quarter (this year, a wide custom range)
+     get the bigger browser budget — the relay answers its cached windows
+     instantly, so this only matters for the rare cold/no-cache case
+     (11 Dec "aborted at 40s" incident). */
   const allTimeWindow = !/[?&]from=/.test(url);
-  const budget = allTimeWindow ? 75000 : 40000;
+  let winDays = NaN;
+  if (!allTimeWindow) {
+    const fm = /[?&]from=([^&]+)/.exec(url);
+    if (fm) {
+      const from = decodeURIComponent(fm[1]);
+      const ft = Date.parse(from);
+      if (!Number.isNaN(ft)) winDays = (Date.now() - ft) / 86400000;
+      else {
+        const m = /^(\d{4})-(\d{2})-(\d{2})T/.exec(from);
+        if (m) winDays = (Date.now() - new Date(+m[1], +m[2] - 1, +m[3]).getTime()) / 86400000;
+      }
+    }
+  }
+  const budget = (allTimeWindow || Number.isNaN(winDays) || winDays > 92) ? 75000 : 40000;
   let timer = setTimeout(() => controller.abort(), budget);
   try {
     /* one quiet auto-retry when the relay answers 502/503/504 (see the
@@ -1531,10 +1566,11 @@ function lgBuildFilterBar() {
   });
 
   /* ── period wiring ──
-     The trigger is now a BUTTON: clicking it opens the popup with quick-range
-     buttons + calendar. The From/To inputs are ALWAYS prefilled with the
-     last-30-days dates (or the active custom range), so the calendar is
-     ready to tweak immediately — exactly the behavior the user asked for. */
+     The trigger is a BUTTON: clicking it opens the popup with quick-range
+     buttons + calendar. The From/To inputs are prefilled with the ACTIVE
+     range (quick window or last custom range), so the calendar always
+     mirrors what the page is showing — exactly the behavior the user
+     asked for. */
   const pop = $('#lgPeriodPop');
   /* yyyy-mm-dd in LOCAL time (toISOString would shift back one calendar day
      at +04:00 whenever the local time is before 04:00 UTC-offset order) */
@@ -1545,18 +1581,25 @@ function lgBuildFilterBar() {
   const prefillRange = () => {
     const fromInp = $('#lgPeriodFrom');
     const toInp = $('#lgPeriodTo');
-    let fromMs, toMs;
+    let fromMs = null, toMs = null;
     if (per.kind === 'custom' && per.fromMs != null) {
       /* keep the active custom range so Apply/Cancel are reversible */
       fromMs = per.fromMs;
       toMs = per.toMs;
     } else {
-      /* ALWAYS prefill the calendar with the last 30 days — the period the
-         user asked the calendar to open with */
-      fromMs = lgDayStart(new Date(Date.now() - 29 * 86400000)).getTime();
-      toMs = lgDayStart(new Date()).getTime();
+      /* Prefill the calendar with the ACTIVE quick range so the fields
+         mirror what the page is actually showing (11 Dec "This year /
+         All time don't prefill" fix): This year → Jan 1, This month → the
+         1st, Last 30 days → as before, All time → empty From (no bound). */
+      const range = lgPeriodRange(per.kind);
+      if (range && range.from) {
+        fromMs = lgIsoMs(range.from);
+        /* quick windows are open-ended ("until now") — surface today as
+           the To date so the calendar matches the on-screen window */
+        toMs = range.to ? lgIsoMs(range.to) : lgDayStart(new Date()).getTime();
+      }
     }
-    fromInp.value = localDate(new Date(fromMs));
+    fromInp.value = fromMs != null ? localDate(new Date(fromMs)) : '';
     toInp.value = toMs != null ? localDate(new Date(toMs)) : '';
   };
   const openPop = () => { prefillRange(); pop.classList.remove('hidden'); };
