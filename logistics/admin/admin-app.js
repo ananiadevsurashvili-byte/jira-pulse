@@ -883,7 +883,10 @@ async function admFetchDesk(force) {
   const domain = PUBLISH_DOMAIN;
   const ctrl = new AbortController();
   _admAbort = ctrl;
-  let timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 40000);
+  /* dashboard desks query the whole desk up front — give them the same
+     longer budget the viewer All-time window gets (11 Dec incident) */
+  const budget = 75000;
+  let timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, budget);
   try {
     const url = PUB_RELAY + '?cmd=desk&project=' + DESK_PROJECT + '&domain=' + encodeURIComponent(domain);
     /* one quiet auto-retry when the relay answers 502/503/504 (the relay
@@ -895,7 +898,7 @@ async function admFetchDesk(force) {
         await new Promise((resolve) => setTimeout(resolve, 900));
         clearTimeout(timer);
         if (ctrl.signal.aborted) break;   /* user navigated away */
-        timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 40000);
+        timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, budget);
       }
       r = await fetch(url, { signal: ctrl.signal, headers: window.JPSession ? JPSession.headers() : {} });
       if (attempt === 0 && (r.status === 502 || r.status === 503 || r.status === 504)) continue;

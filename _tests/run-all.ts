@@ -58,6 +58,7 @@ const R: any = await import('./_combined.ts');
 const CREDS_KEY = R.CREDS_KEY as string;
 const PUB_KEY = R.PUB_KEY as string;
 const BOARD_CACHE_KEY = 'jirapulse_board_cache_v2';
+const DESK_CACHE_KEY = 'jirapulse_desk_cache_v4';
 const JIRA = 'https://test.atlassian.net';
 const RELAY = 'https://jirapulse-test.caucasusauto.com/api/';
 const ADMIN_EMAIL = 'anania.devsurashvili@caucasusauto.com';
@@ -540,6 +541,39 @@ async function testDeskHardFailDetail() {
   assert.equal(res.status, 502, 'a hard client-error upstream stays a 502');
   const body = await res.json();
   assert.equal(body.detail, 'HTTP 400', '502 body names the failing upstream status (secret-free)');
+}
+
+async function testDeskStaleServeAndBgRefresh() {
+  console.log('\n[5e] desk stale-serve — expired cache inside 4h serves instantly + background re-sync');
+  resetState();
+  seedStandardWorld();
+  upstream.routes.set('test.atlassian.net/rest/api/3/field', () => ({ status: 200, json: [] }));
+  upstream.routes.set('test.atlassian.net/rest/api/3/search/jql', () => ({
+    status: 200, json: { issues: [], total: 0, isLast: true },
+  }));
+  const res1 = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
+  assert.equal(res1.status, 200);   /* seeds the shared cache */
+  const deskKey = DESK_CACHE_KEY + ':anon:LOG';
+  const seed = await blobMock.getJSON(deskKey) as any;
+  assert.ok(seed && seed.ts, 'cache entry seeded by the first sync');
+  /* age it to 2h — inside the 4h stale window */
+  seed.ts = Date.now() - 2 * 60 * 60 * 1000;
+  blobMock.store.set(deskKey, seed);
+  const t0 = Date.now();
+  const res2 = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
+  const tookMs = Date.now() - t0;
+  assert.equal(res2.status, 200, 'stale-serve must answer 200');
+  const body2 = await res2.json();
+  assert.ok(body2.cached === true && body2.stale === true, 'served from cache with the stale marker');
+  assert.ok(tookMs < 2000, 'stale-serve must be instant, not a live sync (took ' + tookMs + 'ms)');
+  /* give the detached background refresh a beat to land */
+  await new Promise((r2) => { setTimeout(r2, 400); });
+  const warmed = await blobMock.getJSON(deskKey) as any;
+  assert.ok(warmed && warmed.ts > seed.ts, 'background refresh rewrote the cache with fresh data');
+  const res3 = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
+  const body3 = await res3.json();
+  assert.equal(res3.status, 200);
+  assert.ok(body3.cached === true && body3.stale === undefined, 'after the background sync, reads are plain fresh cache hits');
 }
 
 async function testDeskCoalesce() {
@@ -1497,6 +1531,7 @@ await test('Phase 2 — backend sessions (Google verify, email codes, gates)', t
 await test('Phase 3 — cache partitioning, fail-closed allowlist, desk denial', testPhase3);
 await test('Desk self-heal — transient upstream 503 retried once, then 200', testDeskSelfHealRetry);
 await test('Desk self-heal — hard upstream 400 → 502 with diagnosable detail', testDeskHardFailDetail);
+await test('Desk stale-serve — expired cache inside 4h served instantly + background re-sync', testDeskStaleServeAndBgRefresh);
 await test('Desk thundering-herd — parallel anon syncs coalesce into one', testDeskCoalesce);
 await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4);
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);

@@ -53,12 +53,22 @@ export function resetDeskProjectsCache(): void {
    cleans itself: the winner deletes its entry; the settle callbacks also
    delete on everything else; and an expiry timeout even removes an entry
    whose sync crashed without settling (worst legit sync = 4 pages ×
-   2 attempts × 45s, so 150s is an unambiguous zombie). */
-const DESK_FLIGHT_MAX_MS = 150_000;
+   2 attempts × 45s, so 600s is an unambiguous zombie). */
+const DESK_FLIGHT_MAX_MS = 600_000;
 export const deskInFlight = new Map<string, Promise<any>>();
 function deskFlightExpiry(key: string): ReturnType<typeof setTimeout> {
   return setTimeout(() => { deskInFlight.delete(key); }, DESK_FLIGHT_MAX_MS);
 }
+/* stale-serve window + background-refresh cost control.
+   - DESK_STALE_MAX_MS: a cache entry up to 4h old may be served instantly
+     while a background refresh re-syncs (the 11 Dec "All time aborts at
+     40s" fix — viewers see their board immediately instead of waiting out
+     a live sync only to be aborted by the browser timer).
+   - DESK_BG_MAX_MS: only one background refresh per desk key runs at a
+     time, with a hard lease in case the detached task dies uncleanly. */
+const DESK_STALE_MAX_MS = 4 * 60 * 60 * 1000;
+const DESK_BG_MAX_MS = 240_000;
+const deskBgBusy = new Set<string>();
 /* ADF (Atlassian Document Format) body → plain text, one line per block.
    media/mediaInline/mediaSingle nodes emit the SAME " 📷 " marker the
    in-app renderer (jpAdfText) emits, so the desk-payload path can paint
@@ -195,8 +205,31 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
   if (!hadViewerAuth && !forceFresh) {
     try {
       const cached = await blob.getJSON(deskKey) as any;
-      if (cached && cached.data && cached.ts && Date.now() - cached.ts < DESK_CACHE_TTL) {
-        return json({ ...cached.data, cached: true, cacheAge: Date.now() - cached.ts });
+      if (cached && cached.data && cached.ts) {
+        const age = Date.now() - cached.ts;
+        if (age < DESK_CACHE_TTL) {
+          return json({ ...cached.data, cached: true, cacheAge: age });
+        }
+        /* stale-serve (11 Dec "All time aborts at 40s" fix): during
+           working hours the All-time live sync can outlast a browser's
+           patience. If a previous result merely EXPIRED (didn't vanish),
+           serve it instantly and warm the cache in the background instead
+           of blocking the switch. Entries older than DESK_STALE_MAX_MS
+           are too stale to show — those get a real live sync. */
+        if (age < DESK_STALE_MAX_MS) {
+          if (!deskBgBusy.has(deskKey)) {
+            deskBgBusy.add(deskKey);
+            const bgBusyTimer = setTimeout(() => { deskBgBusy.delete(deskKey); }, DESK_BG_MAX_MS);
+            const bgUrl = new URL(u.toString());
+            bgUrl.searchParams.set('fresh', '1');
+            void (async () => {
+              try { await handleDeskCmd(bgUrl, request); }
+              catch { /* best-effort — the next viewer re-warms */ }
+              finally { clearTimeout(bgBusyTimer); deskBgBusy.delete(deskKey); }
+            })();
+          }
+          return json({ ...cached.data, cached: true, stale: true, cacheAge: age });
+        }
       }
     } catch { /* cache miss — fall through to the live sync */ }
   }

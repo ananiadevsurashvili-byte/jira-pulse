@@ -965,7 +965,14 @@ async function lgFetchDeskForce(force = false, opts = {}) {
   if (typeof opts.signalCb === 'function') {
     try { opts.signalCb(controller); } catch (_) {}
   }
-  let timer = setTimeout(() => controller.abort(), 40000);
+  /* All-time syncs are the heaviest Jira request the desk makes (thousands
+     of rows over several pages, vulnerable to Jira's slow hours). They get
+     a bigger browser budget than bounded windows — the relay now answers
+     cached All-time instantly, so this only matters for the rare
+     cold/no-cache case (11 Dec "aborted at 40s" incident). */
+  const allTimeWindow = !/[?&]from=/.test(url);
+  const budget = allTimeWindow ? 75000 : 40000;
+  let timer = setTimeout(() => controller.abort(), budget);
   try {
     /* one quiet auto-retry when the relay answers 502/503/504: the relay
        already retries Jira once server-side, so a transient error reaching
@@ -977,7 +984,7 @@ async function lgFetchDeskForce(force = false, opts = {}) {
         await new Promise((resolve) => setTimeout(resolve, 900));
         clearTimeout(timer);
         if (controller.signal.aborted) break;   /* user navigated away */
-        timer = setTimeout(() => controller.abort(), 40000);
+        timer = setTimeout(() => controller.abort(), budget);
       }
       res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
       if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) continue;
