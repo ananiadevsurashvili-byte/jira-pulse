@@ -507,8 +507,12 @@ async function lgSendAdmPing(email) {
 }
 async function fetchAdmStats() {
   try {
-    /* lgStats is admin-gated on the relay (it lists visitor emails) */
-    const headers = { 'Accept': 'application/json' };
+    /* lgStats is admin-gated on the relay (it lists visitor emails):
+       the relay accepts the pasted admin token OR a relay-verified
+       admin session — the org session headers ride along so a fresh
+       sign-in works even when the token was never pasted in this
+       browser session (11 Dec "usage card shows dashes" fix) */
+    const headers = Object.assign({ 'Accept': 'application/json' }, window.JPSession ? JPSession.headers() : {});
     const tk = pubAdminToken();
     if (tk) headers['x-jp-admin'] = tk;
     const r = await fetch(PUB_RELAY + '?cmd=lgStats', { headers });

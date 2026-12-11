@@ -342,6 +342,24 @@ async function testPhase2() {
   const whoBad = await handlerUrl('?cmd=auth:whoami', { headers: { 'x-jp-session': 'AAAA_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } });
   assert.equal(whoBad.status, 401);
 
+  /* 4c-2. lgStats (READ) accepts a relay-verified admin SESSION as an
+     alternative to the pasted x-jp-admin token — the token lives in ONE
+     browser's sessionStorage, so a fresh/incognito admin sign-in used to
+     render the usage card with dashes (11 Dec fix). */
+  const lgStatsAdmin = await handlerUrl('?cmd=lgStats', { headers: { 'x-jp-session': gBody.sessionToken } });
+  assert.equal(lgStatsAdmin.status, 200, 'admin session must read lgStats without the pasted token');
+  assert.equal(((await lgStatsAdmin.json()) as any).ok, true);
+  /* a NON-admin org session is still rejected */
+  const vG = await handlerUrl('?cmd=auth:google', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ credential: signGoogleIdToken(googleClaims({ email: VIEWER_EMAIL })) }),
+  });
+  assert.equal(vG.status, 200, 'org viewer sign-in succeeds');
+  const vTok = ((await vG.json()) as any).sessionToken;
+  assert.ok(vTok, 'viewer session minted');
+  const lgStatsViewer = await handlerUrl('?cmd=lgStats', { headers: { 'x-jp-session': vTok } });
+  assert.equal(lgStatsViewer.status, 401, 'non-admin session must NOT read lgStats');
+
   /* 4d. random email code: generated server-side, delivered by the org mailer,
          verified only relay-side; deterministic offline computation is gone */
   resetState(); seedStandardWorld();

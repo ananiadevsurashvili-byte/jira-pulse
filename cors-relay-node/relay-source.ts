@@ -988,8 +988,20 @@ async function lgStatsFor(bucket: Record<string, any> | undefined): Promise<any>
 
 async function handleLgStats(request: Request): Promise<Response> {
   /* Login-activity stats expose visitor emails and user agents → the
-     response is restricted to the relay admin (x-jp-admin token). */
-  if (!(await adminAuthed(request))) return json({ error: 'admin auth required' }, 401);
+     response is restricted to the relay admin: EITHER the x-jp-admin
+     shared secret OR a relay-verified admin session (mintSession sets
+     `admin` server-side from ADMIN_EMAILS — the browser cannot claim
+     it). The session path keeps the admin dashboards' usage card working
+     after a fresh sign-in: the pasted token lives only in one browser's
+     sessionStorage, so a new/incognito session used to show dashes
+     (11 Dec "Platform usage & logins is empty" fix). A READ command only
+     — every admin WRITE keeps requiring the shared token. */
+  let statsAuthed = await adminAuthed(request);
+  if (!statsAuthed) {
+    const sess = await authSession(request);
+    statsAuthed = !!sess && sess.admin === true;
+  }
+  if (!statsAuthed) return json({ error: 'admin auth required' }, 401);
   /* v2 = per-surface { desk, admin }; fall back to v1 (legacy union) when empty */
   const v2 = (await blob.getJSON(LG_LOGINS_V2_KEY)) || null;
   const now = Date.now();
