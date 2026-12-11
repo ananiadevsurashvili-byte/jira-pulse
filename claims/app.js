@@ -1,20 +1,20 @@
 /* ═══════════════════════════════════════════════════════════════════════
-   JiraPulse · Fines Desk (fines/app.js)
+   JiraPulse · Claims Desk (claims/app.js)
 
-   A standalone mini-app that lives at /fines/ alongside the main
+   A standalone mini-app that lives at /claims/ alongside the main
    JiraPulse dashboard. It is a clone of the Logistics desk reusing the
    SAME auth system, theme, language, connection and session storage as
    the main app (same localStorage keys), but shows a filtered task list
-   for ONE Service-Desk project (FINES_PROJECT):
+   for ONE Service-Desk project (CLAIMS_PROJECT):
 
      • gate: Google sign-in (org-domain restricted) + email one-time code
-     • data: relay ?cmd=desk — all fines issues EXCEPT label "Internal"
+     • data: relay ?cmd=desk — all claims issues EXCEPT label "Internal"
      • table: key↗ / title (summary) with description under it / status /
        assignee / registered / updated / direction
      • global search + per-column filters + click-to-sort headers
 
-   The project key defaults to FINES_PROJECT_DEFAULT and can be overridden
-   without a redeploy: /fines/?project=<KEY> persists it to localStorage.
+   The project key defaults to CLAIMS_PROJECT_DEFAULT and can be overridden
+   without a redeploy: /claims/?project=<KEY> persists it to localStorage.
    Own state uses fn_/jp_fn_ localStorage keys so the two desks never
    crosstalk on the same origin.
 
@@ -41,21 +41,21 @@ const PUBLISH_DOMAIN = 'caucasusauto.com';   /* allowed email domain */
 const GOOGLE_CLIENT_ID = '671098966570-21bp1aeud5o2glbjsliif3foi6n71gmh.apps.googleusercontent.com';
 
 const JIRA_DOMAIN = 'caucasusauto.atlassian.net';   /* link base for issue keys */
-const FINES_PROJECT_DEFAULT = 'FNS';                 /* Service-Desk project key */
-const LS_FIN_PROJECT = 'fn_project_v2';              /* ?project= override persists here */
-const FINES_PROJECT = (() => {
+const CLAIMS_PROJECT_DEFAULT = 'FNS';                 /* Service-Desk project key */
+const LS_CLAIMS_PROJECT = 'fn_project_v2';              /* ?project= override persists here */
+const CLAIMS_PROJECT = (() => {
   try {
     const qp = (new URLSearchParams(location.search).get('project') || '').trim().toUpperCase();
     if (/^[A-Z][A-Z0-9_]{1,9}$/.test(qp)) {
-      localStorage.setItem(LS_FIN_PROJECT, qp);
+      localStorage.setItem(LS_CLAIMS_PROJECT, qp);
       return qp;
     }
-    const saved = (localStorage.getItem(LS_FIN_PROJECT) || '').trim().toUpperCase();
+    const saved = (localStorage.getItem(LS_CLAIMS_PROJECT) || '').trim().toUpperCase();
     if (/^[A-Z][A-Z0-9_]{1,9}$/.test(saved)) return saved;
   } catch (_) { /* non-fatal */ }
-  return FINES_PROJECT_DEFAULT;
+  return CLAIMS_PROJECT_DEFAULT;
 })();
-const DESK_PROJECT = FINES_PROJECT;                  /* the Service-Desk project key */
+const DESK_PROJECT = CLAIMS_PROJECT;                  /* the Service-Desk project key */
 const DESK_EXCLUDE_LABEL = 'internal';               /* case-insensitive exclusion */
 
 /* shared localStorage keys — values sync automatically with the main app */
@@ -163,12 +163,12 @@ const I18N = {
     'theme.light': 'Light theme',
     'auth.sending': 'Sending…',
     /* logistics-specific keys */
-    'lg.headTitle': 'Fines desk',
-    'lg.orgBadge': 'Fines',
-    'lg.toMain': 'Refresh Fines desk',
-    'lg.title': 'Fines desk',
-    'lg.subtitle': 'Live fines service-desk tasks · restricted to @caucasusauto.com',
-    'lg.listTitle': 'Fines tasks',
+    'lg.headTitle': 'Claims desk',
+    'lg.orgBadge': 'Claims',
+    'lg.toMain': 'Refresh Claims desk',
+    'lg.title': 'Claims desk',
+    'lg.subtitle': 'Live claims service-desk tasks · restricted to @caucasusauto.com',
+    'lg.listTitle': 'Claims tasks',
     'lg.listSub': 'All service-desk requests · items labeled "Internal" are hidden',
     'lg.refresh': 'Refresh',
     'lg.refreshing': 'Refreshing…',
@@ -243,9 +243,9 @@ const I18N = {
     'lg.descLabel': 'Description',
     'lg.scrollLeft': 'Scroll left',
     'lg.scrollRight': 'Scroll right',
-    'lg.errorLoad': 'Could not load fines tasks ({m}).',
+    'lg.errorLoad': 'Could not load claims tasks ({m}).',
     'lg.errorNoCreds': 'No Jira credentials available for the relay. The admin must connect once from the main JiraPulse app (which stores relay creds), then reload this page.',
-    'lg.footer': 'JiraPulse · Fines desk — live Jira data, org-only access',
+    'lg.footer': 'JiraPulse · Claims desk — live Jira data, org-only access',
   },
   ka: {
     'settings.email': 'ელფოსტა',
@@ -274,12 +274,12 @@ const I18N = {
     'theme.dark': 'მუქი თემა',
     'theme.light': 'ღია თემა',
     'auth.sending': 'იგზავნება…',
-    'lg.headTitle': 'ჯარიმების დესკი',
-    'lg.orgBadge': 'ჯარიმები',
-    'lg.toMain': 'ჯარიმების გვერდის განახლება',
-    'lg.title': 'ჯარიმების დესკი',
-    'lg.subtitle': 'ჯარიმების სერვის-დესკის ამოცანები · მხოლოდ @caucasusauto.com-ისთვის',
-    'lg.listTitle': 'ჯარიმების ამოცანები',
+    'lg.headTitle': 'მოთხოვნების დესკი',
+    'lg.orgBadge': 'მოთხოვნები',
+    'lg.toMain': 'მოთხოვნების გვერდის განახლება',
+    'lg.title': 'მოთხოვნების დესკი',
+    'lg.subtitle': 'მოთხოვნების სერვის-დესკის ამოცანები · მხოლოდ @caucasusauto.com-ისთვის',
+    'lg.listTitle': 'მოთხოვნების ამოცანები',
     'lg.listSub': 'სერვის-დესკის ყველა მოთხოვნა · „Internal" ლეიბლიანი ამოცანები დამალულია',
     'lg.refresh': 'განახლება',
     'lg.refreshing': 'განახლება…',
@@ -354,9 +354,9 @@ const I18N = {
     'lg.descLabel': 'აღწერა',
     'lg.scrollLeft': 'ჩამოსქროლე მარცხნივ',
     'lg.scrollRight': 'ჩამოსქროლე მარჯვნივ',
-    'lg.errorLoad': 'ჯარიმების ამოცანების ჩატვირთვა ვერ მოხერხდა ({m}).',
+    'lg.errorLoad': 'მოთხოვნების ამოცანების ჩატვირთვა ვერ მოხერხდა ({m}).',
     'lg.errorNoCreds': 'რელეისთვის Jira-ს ავტორიზაცია მიუწვდომელია. ადმინმა ერთხელ უნდა დაუკავშირდეს ძირითად JiraPulse აპლიკაციას (ინახავს relay-ის ავტორიზაციას) და შემდეგ გადატვირთოს ეს გვერდი.',
-    'lg.footer': 'JiraPulse · ჯარიმების დესკი — პირდაპირი Jira მონაცემები, მხოლოდ ორგანიზაციისთვის',
+    'lg.footer': 'JiraPulse · მოთხოვნების დესკი — პირდაპირი Jira მონაცემები, მხოლოდ ორგანიზაციისთვის',
   },
 };
 
@@ -479,7 +479,7 @@ function lgClearSession() {
   try { localStorage.removeItem(LS_PUB_SESSION); } catch { /* noop */ }
 }
 
-/* ── usage ping: tell the relay this viewer opened the fines desk ──
+/* ── usage ping: tell the relay this viewer opened the claims desk ──
    one-shot per page load · powers the admin panel's "platform logins".
    Phase 2.3: the identity comes from the verified session — the body no
    longer carries (spoofable) email. */
@@ -827,7 +827,7 @@ function lgSignOut() {
 /* ── data layer: relay ?cmd=desk ─────────────────────────────────────
    Viewer with their own Jira connection forwards Basic auth (their creds,
    zero stored secrets); otherwise the relay falls back to the admin's
-   stored creds. All fines issues except label "Internal" come back. */
+   stored creds. All claims issues except label "Internal" come back. */
 function lgSaveSnapshot(data) {
   try {
     localStorage.setItem(LS_LG_SNAPSHOT, JSON.stringify({ ts: Date.now(), data }));
@@ -2608,7 +2608,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   /* content wiring */
   $('#lgRefreshBtn').addEventListener('click', () => lgLoad(true));
-  /* brand click: stay on the Fines page — reload it for fresh data
+  /* brand click: stay on the Claims page — reload it for fresh data
      (previously navigated away to the dashboards, which felt like a trap) */
   $('#lgBrandBtn').addEventListener('click', () => { location.reload(); });
   $('#lgBrandBtn').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') location.reload(); });

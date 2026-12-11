@@ -1,10 +1,10 @@
 'use strict';
-/* JiraPulse · Fines admin dashboard (standalone - no module imports)
-   A clone of the logistics admin reading the FINES_PROJECT desk instead.
+/* JiraPulse · CX admin dashboard (standalone - no module imports)
+   A clone of the logistics admin reading the CX_PROJECT desk instead.
    Auth: admin-whitelist (Google GSI or email code) → relay ?cmd=desk + lgPing/lgStats
    Metrics: KPIs, canvas charts, per-user & per-direction leaderboards, login activity.
-   The project key defaults to FINES_PROJECT_DEFAULT; /fines/admin/?project=<KEY>
-   overrides it and persists to localStorage (fn_project_v1). */
+   The project key defaults to CX_PROJECT_DEFAULT; /CX/admin/?project=<KEY>
+   overrides it and persists to localStorage (cx_project_v1). */
 
 /* ═══ 1. Constants & state ═══ */
 const PUB_RELAY = '/api/';   /* backend: same-origin k8s ingress route (separate Deployment) */
@@ -12,31 +12,31 @@ const PUBLISH_DOMAIN = 'caucasusauto.com';
 const GOOGLE_CLIENT_ID = '671098966570-21bp1aeud5o2glbjsliif3foi6n71gmh.apps.googleusercontent.com';
 const JIRA_DOMAIN = 'caucasusauto.atlassian.net';
 const JIRA_BASE = 'https://' + JIRA_DOMAIN + '/browse/';
-const FINES_PROJECT_DEFAULT = 'FNS';
-const LS_FIN_PROJECT = 'fn_project_v2';   /* shared with fines/app.js */
-const FINES_PROJECT = (() => {
+const CX_PROJECT_DEFAULT = 'CX';   /* PLACEHOLDER — no CX Jira project chosen yet; /cx/admin/?project=<KEY> persists the real key */
+const LS_CX_PROJECT = 'cx_project_v2';   /* shared with CX/app.js */
+const CX_PROJECT = (() => {
   try {
     const qp = (new URLSearchParams(location.search).get('project') || '').trim().toUpperCase();
     if (/^[A-Z][A-Z0-9_]{1,9}$/.test(qp)) {
-      localStorage.setItem(LS_FIN_PROJECT, qp);
+      localStorage.setItem(LS_CX_PROJECT, qp);
       return qp;
     }
-    const saved = (localStorage.getItem(LS_FIN_PROJECT) || '').trim().toUpperCase();
+    const saved = (localStorage.getItem(LS_CX_PROJECT) || '').trim().toUpperCase();
     if (/^[A-Z][A-Z0-9_]{1,9}$/.test(saved)) return saved;
   } catch (_) { /* non-fatal */ }
-  return FINES_PROJECT_DEFAULT;
+  return CX_PROJECT_DEFAULT;
 })();
-const DESK_PROJECT = FINES_PROJECT;
+const DESK_PROJECT = CX_PROJECT;
 const DESK_EXCLUDE_LABEL = 'internal';
 const ADMIN_EMAILS = [
   'anania.devsurashvili@caucasusauto.com',
   'ani@caucasusauto.com'
 ];
 const LS_THEME = 'jp_theme', LS_LANG = 'jp_lang';
-const LS_ADM_PERIOD = 'jp_fn_adm_period_v1';
-const LS_ADM_CHPERIOD = 'jp_fn_adm_chperiod_v1';
-const LS_ADM_FIELDIDS = 'jp_fn_fieldids_v1';
-const LS_ADM_SLA_GOALS = 'jp_fn_adm_sla_goals_v1';
+const LS_ADM_PERIOD = 'jp_cx_adm_period_v1';
+const LS_ADM_CHPERIOD = 'jp_cx_adm_chperiod_v1';
+const LS_ADM_FIELDIDS = 'jp_cx_fieldids_v1';
+const LS_ADM_SLA_GOALS = 'jp_cx_adm_sla_goals_v1';
 const ADM_LIVE_TTL = 30 * 1000;
 /* SLA goal defaults — the goals set in JSM (time to first response 2h,
    time to resolution 30h). Non-admin surfaces use the relay-stored values;
@@ -111,11 +111,11 @@ function toast(msg, ms) {
 /* ═══ 3. I18N ═══ */
 const I18N = {
   en: {
-    'lg.toMain': 'Back to Fines desk', 'lg.footer': 'JiraPulse · Fines admin — live Jira data, admin-only access',
+    'lg.toMain': 'Back to CX desk', 'lg.footer': 'JiraPulse · CX admin — live Jira data, admin-only access',
     'lg.loading': 'Loading tasks…', 'lg.refresh': 'Refresh',
-    'adm.badge': 'Fines Admin', 'adm.headTitle': 'Fines admin',
-    'adm.title': 'Fines admin', 'adm.subtitle': 'Metrics and activity dashboard · admin accounts only',
-    'adm.dashTitle': 'Dashboard', 'adm.dashSub': 'All fines service-desk metrics · items labeled “Internal” are hidden',
+    'adm.badge': 'CX Admin', 'adm.headTitle': 'CX admin',
+    'adm.title': 'CX admin', 'adm.subtitle': 'Metrics and activity dashboard · admin accounts only',
+    'adm.dashTitle': 'Dashboard', 'adm.dashSub': 'All CX service-desk metrics · items labeled “Internal” are hidden',
     'adm.period': 'Period', 'adm.customRange': 'Custom range',
     'adm.p.24h': 'Last 24 hours',
     'adm.p.30d': 'Last 30 days', 'adm.p.month': 'This month', 'adm.p.quarter': 'This quarter',
@@ -164,7 +164,7 @@ const I18N = {
     'adm.activity': 'Platform usage & logins', 'adm.act.now': 'Active now', 'adm.act.today': 'Visitors today',
     'adm.act.week': 'This week', 'adm.act.total': 'Total users', 'adm.act.lastSeen': 'Last seen',
     'adm.act.sessions': 'Sessions', 'adm.act.state': 'State', 'adm.act.online': 'Online', 'adm.act.offline': 'Offline',
-    'adm.act.desk': 'Fines desk', 'adm.act.admin': 'Admin panel', 'adm.act.first': 'First visit',
+    'adm.act.desk': 'CX desk', 'adm.act.admin': 'Admin panel', 'adm.act.first': 'First visit',
     'adm.act.surface': 'Surface', 'adm.act.union': 'Overall platform', 'adm.act.dwell': 'Usage', 'adm.act.both': 'Desk + Admin',
     'adm.ch.period': 'Period', 'adm.ch.periodMaster': 'Master period',
     'adm.count.n': '{n} task(s)', 'adm.count.loading': 'Loading…', 'adm.fetched': 'Updated {t}',
@@ -223,11 +223,11 @@ const I18N = {
     'adm.sla.dl.slaRespNodata': 'First response · no reply data', 'adm.sla.dl.slaResNodata': 'Resolution · no data'
   },
   ka: {
-    'lg.toMain': 'ჯარიმების მაგიდაზე', 'lg.footer': 'JiraPulse · ჯარიმების ადმინი — ცოცხალი მონაცემები, მხოლოდ ადმინისთვის',
+    'lg.toMain': 'CX  მაგიდაზე', 'lg.footer': 'JiraPulse · CX  ადმინი — ცოცხალი მონაცემები, მხოლოდ ადმინისთვის',
     'lg.loading': 'დავალებები იტვირთება…', 'lg.refresh': 'განახლება',
-    'adm.badge': 'ჯარიმების ადმინი', 'adm.headTitle': 'ჯარიმების ადმინი',
-    'adm.title': 'ჯარიმების ადმინი', 'adm.subtitle': 'მეტრიკები და აქტივობები · მხოლოდ ადმინისთვის',
-    'adm.dashTitle': 'დაშბორდი', 'adm.dashSub': 'ჯარიმების სერვის-დესკის სრული მეტრიკები · “Internal” ეტიკეტი მალუფებულია',
+    'adm.badge': 'CX  ადმინი', 'adm.headTitle': 'CX  ადმინი',
+    'adm.title': 'CX  ადმინი', 'adm.subtitle': 'მეტრიკები და აქტივობები · მხოლოდ ადმინისთვის',
+    'adm.dashTitle': 'დაშბორდი', 'adm.dashSub': 'CX  სერვის-დესკის სრული მეტრიკები · “Internal” ეტიკეტი მალუფებულია',
     'adm.period': 'პერიოდი', 'adm.customRange': 'თვითონ არჩეული',
     'adm.p.24h': 'ბოლო 24 საათი',
     'adm.p.30d': 'ბოლო 30 დღე', 'adm.p.month': 'ეს თვე', 'adm.p.quarter': 'ეს კვარტალი',
@@ -271,7 +271,7 @@ const I18N = {
     'adm.activity': 'პლატფორმის გამოყენება და ლოგინები', 'adm.act.now': 'ახლა აქტიური', 'adm.act.today': 'დღეს ვიზიტორი',
     'adm.act.week': 'ამ კვირაში', 'adm.act.total': 'სულ მომხმარებელი', 'adm.act.lastSeen': 'ბოლო აქტიური',
     'adm.act.sessions': 'სესიები', 'adm.act.state': 'სტატუსი', 'adm.act.online': 'ლოგინში', 'adm.act.offline': 'არ არის',
-    'adm.act.desk': 'ჯარიმების მაგიდა', 'adm.act.admin': 'ადმინ პანელი', 'adm.act.first': 'პირველი ვიზიტი',
+    'adm.act.desk': 'CX  მაგიდა', 'adm.act.admin': 'ადმინ პანელი', 'adm.act.first': 'პირველი ვიზიტი',
     'adm.act.surface': 'ზედაპირი', 'adm.act.union': 'მთლიანი პლატფორმა', 'adm.act.dwell': 'გამოყენება', 'adm.act.both': 'მაგიდა + ადმინი',
     'adm.ch.period': 'პერიოდი', 'adm.ch.periodMaster': 'ძირითადი პერიოდი',
     'adm.count.n': '{n} დავალება', 'adm.count.loading': 'იტვირთება…', 'adm.fetched': 'განახლდა {t}',

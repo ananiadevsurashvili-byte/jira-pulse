@@ -48,13 +48,21 @@ All three serve the same static files and call the same relay; the relay's CORS 
 
 A companion mini-app at [/logistics/](https://ananiadevsurashvili-byte.github.io/jira-pulse/logistics/) — the same org login (Google + email code, @caucasusauto.com only) showing a live, filterable task list of the **LOG Service-Desk project** (tasks labeled *Internal* are excluded).
 
-## 💸 Fines Desk
+## 💳 Claims Desk
 
-A clone of the logistics desk for a second department at `/fines/` (admin dashboard at `/fines/admin/`). It reads one Service-Desk project:
+A clone of the logistics desk at `/claims/` (admin dashboard at `/claims/admin/`). It was originally launched as the "Fines desk" at `/fines/` and renamed — it reads the same Service-Desk project:
 
-- the project key defaults to `FIN` and can be overridden without a redeploy by opening `/fines/?project=<KEY>` (persisted in that browser),
+- the project key defaults to `FNS` and can be overridden without a redeploy by opening `/claims/?project=<KEY>` (persisted in that browser),
+- old `/fines/` bookmarks redirect to `/claims/`,
 - the relay only serves anonymous desk reads for projects on its desk allowlist — the built-in set is `LOG`, and the admin extends it at runtime with
   `POST /?cmd=desk:allow` `{"project":"KEY"}` (admin token required; `?cmd=desk:disallow` removes it again).
+
+## 🤝 CX Desk
+
+The same pattern at `/cx/` (admin dashboard at `/cx/admin/`) for a Customer-Experience desk — the Jira project is not chosen yet:
+
+- the key defaults to the literal placeholder `CX`; open `/cx/?project=<KEY>` once to point the desk at the real project,
+- the project key must also be added to the relay's desk allowlist (`POST /?cmd=desk:allow`, admin token) before the desk can serve data.
 
 ## 🔒 Privacy
 

@@ -1,6 +1,7 @@
 /**
  * JiraPulse — shared Jira connection storage (every page: pub, /admin/, /csp/,
- * /csp/admin/, /logistics/, /logistics/admin/, /fines/, /fines/admin/).
+ * /csp/admin/, /logistics/, /logistics/admin/, /claims/, /claims/admin/,
+ * /cx/, /cx/admin/; old /fines/ URLs redirect to /claims/).
  *
  * Regression B (18 Nov 2026 security review): the pages used to read the
  * Jira API token straight out of `jp_conn_v1` in localStorage. After review

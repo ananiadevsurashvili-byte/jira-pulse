@@ -254,16 +254,22 @@ async function testPhase12() {
   store.clear();
   assert.equal(store.load(), null);
 
-  /* every page loads the shared module */
+  /* every page loads the shared module (claims/cx replaced the fines desk —
+     11 Dec 2026 rename; /fines/ ships only a redirect stub, no scripts) */
   const pages = [
     'index.html', 'admin/index.html', 'csp/index.html', 'csp/admin/index.html',
-    'logistics/index.html', 'fines/index.html',
-    'logistics/admin/index.html', 'fines/admin/index.html',
+    'logistics/index.html', 'claims/index.html', 'cx/index.html',
+    'logistics/admin/index.html', 'claims/admin/index.html', 'cx/admin/index.html',
   ];
   for (const p of pages) {
     const html = readFileSync(join(ROOT, p), 'utf8');
     assert.ok(/conn-store\.js/.test(html), p + ' must load conn-store.js');
     assert.ok(/relay-session\.js/.test(html), p + ' must load relay-session.js');
+  }
+  /* the old /fines/ URLs are bookmarks-only redirect stubs */
+  for (const stub of ['fines/index.html', 'fines/admin/index.html']) {
+    const html = readFileSync(join(ROOT, stub), 'utf8');
+    assert.ok(/http-equiv="refresh"/.test(html) && /\/claims\//.test(html), stub + ' must redirect to /claims/');
   }
 }
 
@@ -277,7 +283,7 @@ async function testPhase13() {
   const legacyMigrated = /localStorage\.getItem\(LS_PUB_ADMIN_TOKEN\)[\s\S]{0,200}sessionStorage\.setItem\(SS_PUB_ADMIN_TOKEN/.test(app);
   assert.ok(legacyMigrated, 'legacy localStorage token must be migrated to sessionStorage');
   /* admin panels already ship the same pattern */
-  for (const p of ['logistics/admin/admin-app.js', 'fines/admin/admin-app.js']) {
+  for (const p of ['logistics/admin/admin-app.js', 'claims/admin/admin-app.js', 'cx/admin/admin-app.js']) {
     const src = readFileSync(join(ROOT, p), 'utf8');
     assert.ok(src.includes('SS_PUB_ADMIN_TOKEN') && src.includes('sessionStorage.getItem(SS_PUB_ADMIN_TOKEN)'), p + ' reads from sessionStorage');
   }
@@ -699,8 +705,8 @@ async function testPhase4() {
   /* 6d. SRI on every CDN script tag (GSI exempt: Google serves dynamic JS) */
   const pages = [
     'index.html', 'admin/index.html', 'csp/index.html', 'csp/admin/index.html',
-    'logistics/index.html', 'fines/index.html',
-    'logistics/admin/index.html', 'fines/admin/index.html',
+    'logistics/index.html', 'claims/index.html', 'cx/index.html',
+    'logistics/admin/index.html', 'claims/admin/index.html', 'cx/admin/index.html',
   ];
   for (const p of pages) {
     const html = readFileSync(join(ROOT, p), 'utf8');
@@ -1075,7 +1081,8 @@ async function test30NovRound3() {
   console.log('  · LOW — zero inline <script> blocks across all served pages');
   const pages = ['index.html', join('admin', 'index.html'), join('csp', 'index.html'), join('csp', 'admin', 'index.html'),
     join('logistics', 'index.html'), join('logistics', 'admin', 'index.html'),
-    join('fines', 'index.html'), join('fines', 'admin', 'index.html')];
+    join('claims', 'index.html'), join('claims', 'admin', 'index.html'),
+    join('cx', 'index.html'), join('cx', 'admin', 'index.html')];
   for (const p of pages) {
     const html = readFileSync(join(ROOT, p), 'utf8');
     const inline = html.match(/<script(?![^>]*\bsrc=)[^>]*>/g) || [];
@@ -1284,7 +1291,8 @@ async function testNodeContainer() {
   }
   assert.ok(!existsSync(join(ROOT, 'cors-relay')) && !existsSync(join(ROOT, 'cors-relay-cf')),
     'the Val Town and Cloudflare relay copies are removed');
-  for (const p of ['app.js', 'logistics/app.js', 'fines/app.js', 'logistics/admin/admin-app.js', 'fines/admin/admin-app.js',
+  for (const p of ['app.js', 'logistics/app.js', 'claims/app.js', 'cx/app.js',
+    'logistics/admin/admin-app.js', 'claims/admin/admin-app.js', 'cx/admin/admin-app.js',
     'csp/index.html', 'csp/admin/index.html', 'docker/nginx.conf']) {
     const src = readFileSync(join(ROOT, p), 'utf8');
     assert.ok(!/web\.val\.run/.test(src), p + ' must not reference the Val Town relay');
@@ -1532,8 +1540,8 @@ async function testValkeyStore() {
 async function testSyntax() {
   const bundles = [
     'app.js', 'conn-store.js', 'relay-session.js',
-    'logistics/app.js', 'fines/app.js',
-    'logistics/admin/admin-app.js', 'fines/admin/admin-app.js',
+    'logistics/app.js', 'claims/app.js', 'cx/app.js',
+    'logistics/admin/admin-app.js', 'claims/admin/admin-app.js', 'cx/admin/admin-app.js',
   ];
   for (const b of bundles) {
     execFileSync(process.execPath, ['--check', join(ROOT, b)], { stdio: 'pipe' });
