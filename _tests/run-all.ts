@@ -807,7 +807,8 @@ async function testClaimProjectForwardSafe() {
     const src = readFileSync(join(ROOT, p), 'utf8');
     assert.ok(src.includes("'fn_project_v3'"), p + ' must use the v3 saved-project key');
     assert.ok(!src.includes("'fn_project_v2'") && !src.includes("'fn_project_v1'"), p + ' must not reference old v1/v2 saved-key versions');
-    assert.ok(src.includes("CLAIMS_PROJECT_DEFAULT = 'FNS'"), p + ' default must stay FNS until the agreed cutover');
+    /* staging phase-1 config: default = numeric ID while Jira keeps FNS */
+    assert.ok(src.includes("CLAIMS_PROJECT_DEFAULT = '12097'"), p + ' default must be the numeric project id (12097) on staging');
     const uses = src.split(SEL).length - 1;
     assert.ok(uses >= 2, p + ' must validate ?project= with the numeric-selector regex in both spots (found ' + uses + ')');
     assert.ok(!/\/\^\[A-Z\]\[A-Z0-9_\]\{1,9\}\$\//.test(src), p + ' must keep no letter-only selector regex behind');

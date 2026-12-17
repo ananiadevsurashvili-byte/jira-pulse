@@ -12,10 +12,11 @@ const PUBLISH_DOMAIN = 'caucasusauto.com';
 const GOOGLE_CLIENT_ID = '671098966570-21bp1aeud5o2glbjsliif3foi6n71gmh.apps.googleusercontent.com';
 const JIRA_DOMAIN = 'caucasusauto.atlassian.net';
 const JIRA_BASE = 'https://' + JIRA_DOMAIN + '/browse/';
-const CLAIMS_PROJECT_DEFAULT = 'FNS';
-/* v3 rename-safety (17 Dec): see claims/app.js — the v2-era saved 'FNS'
-   is ignored, numeric project IDs are accepted, default stays FNS until
-   the agreed cutover. */
+/* Staging phase-1 config (18 Dec): default = Jira project ID 12097 while
+   Jira keeps the FNS key — see claims/app.js. */
+const CLAIMS_PROJECT_DEFAULT = '12097';
+/* v3 rename-safety (17 Dec): see claims/app.js — the v2-era saved values
+   are ignored, numeric project IDs are accepted. */
 const LS_CLAIMS_PROJECT = 'fn_project_v3';   /* shared with claims/app.js */
 const CLAIMS_PROJECT = (() => {
   try {
