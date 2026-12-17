@@ -14,6 +14,11 @@ export const ORG_EMAIL_DOMAIN = "caucasusauto.com";
 
 /* ── Logistics viewer page (?cmd=desk) ── */
 export const DESK_EXCLUDE_LABEL = "Internal";
+/* Sensitive-case issue types (Jira issuetype IDs). Records of these types
+   never leave the relay in ANY stored-cred response (desk list, ?url=
+   detail, deskAttach, deskSla) even without the Internal label or a
+   security level. 11633 = claims "sensitive case" task type. */
+export const SENSITIVE_ISSUETYPE_IDS = ["11633"];
 export const DESK_FIELDS_BASE = "summary,description,status,resolution,resolutiondate,created,updated,assignee,reporter,labels,attachment,comment";
 
 /* desk response blob-cache: one full LOG sync costs ~40 sequential Jira
@@ -69,9 +74,21 @@ export async function sha256Hex(s: string): Promise<string> {
    (18 Nov review Phase 3.3: the desk handlers previously skipped checks
    2 and 3 entirely, leaking restricted-issue attachments and SLAs.) */
 export function anonIssueAllowed(fields: any, allowed: Set<string>): string | null {
+  /* lookup accepts BOTH selector forms — the project key (letter-started
+     code) and the numeric Jira project id — because a future project KEY
+     rename (e.g. FNS → CLM) must not orphan the published-desk allowlist:
+     publish the ID once and any current/future key keeps working. */
   const proj = String(fields?.project?.key || '');
-  if (!proj || !allowed.has(proj)) return 'issue not published';
+  const projId = String(fields?.project?.id || '');
+  if ((!proj || !allowed.has(proj)) && (!projId || !allowed.has(projId))) return 'issue not published';
   if (fields?.security != null) return 'issue is security-restricted';
+  /* STAGING-PREP FIX (17 Dec): sensitive-case issue types must NEVER leave
+     the relay through any stored-integration-account read — the Internal
+     label and security level are the only prior guards, and the two test
+     records (Jira type 11633) carried NEITHER, so their summaries,
+     comments and attachments were shipping to Jira-less viewers. */
+  const itId = String(fields?.issuetype?.id || '');
+  if (itId && SENSITIVE_ISSUETYPE_IDS.includes(itId)) return 'issue not published';
   const labels: string[] = Array.isArray(fields?.labels)
     ? fields.labels.map((l: any) => String(l || '').toLowerCase()) : [];
   if (labels.includes(String(DESK_EXCLUDE_LABEL || 'Internal').toLowerCase())) return 'issue not published';

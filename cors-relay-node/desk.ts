@@ -13,6 +13,7 @@ import {
   DESK_EXTRA_KEY,
   DESK_FIELDS_BASE,
   DESK_PROJECTS,
+  SENSITIVE_ISSUETYPE_IDS,
   anonIssueAllowed,
   commentIsPublic,
   json,
@@ -155,7 +156,10 @@ function bulkSlaAspect(cf: any, isResp: boolean) {
 
 export async function handleDeskCmd(u: URL, request: Request): Promise<Response> {
   const project = (u.searchParams.get('project') || '').trim().toUpperCase();
-  if (!/^[A-Z][A-Z0-9_]{0,9}$/.test(project)) {
+  /* both selector forms: letter-started project KEY or numeric Jira
+     project id (JQL resolves quoted numeric values as project IDs —
+     the ID form survives any future project-key rename unharmed) */
+  if (!/^([A-Z][A-Z0-9_]{0,9}|\d{1,10})$/.test(project)) {
     return json({ error: 'invalid project' }, 400);
   }
   const domainParam = (u.searchParams.get('domain') || '').trim();
@@ -365,7 +369,11 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
   } catch { /* best-effort — columns just come back empty without it */ }
 
   const SEARCH_FIELDS = [DESK_FIELDS_BASE, directionFieldId, titleFieldId, slaRespFieldId, slaResFieldId]
-    .filter(Boolean).join(',') + (hadViewerAuth ? '' : ',security');
+    .filter(Boolean).join(',')
+    /* issuetype drives the sensitive-case drop inside slimDeskIssue —
+       the field is requested explicitly so every Jira page carries it */
+    + ',issuetype'
+    + (hadViewerAuth ? '' : ',security');
 
   /* ── per-page slimming (memory rest: the "All time" OOM fix) ────────────
      The pagination loop converts EVERY page into the final desk rows the
@@ -385,6 +393,13 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
        match issues that carry the excluded label among others */
     if (((iss.fields?.labels || []) as string[])
       .some((l: unknown) => String(l).toLowerCase() === DESK_EXCLUDE_LABEL.toLowerCase())) return null;
+    /* sensitive-case issue types (e.g. the claims desk type 11633) drop
+       BEFORE any caching — these records keep no Internal label and no
+       security level, so neither of the rules above catches them.
+       Drop only when the field identified it: a payload without an
+       issuetype id is left for the issue-level gate to decide. */
+    const itIdDeny = String(iss?.fields?.issuetype?.id || '');
+    if (itIdDeny && SENSITIVE_ISSUETYPE_IDS.includes(itIdDeny)) return null;
     /* anonymous viewers must not see security-restricted issues (same rule
        as handleBoardCmd; logged-in viewers keep their own Jira scope) */
     if (!hadViewerAuth && iss?.fields?.security != null) return null;
@@ -681,11 +696,11 @@ export async function handleDeskAttachCmd(u: URL, request: Request): Promise<Res
     if (!stored?.domain || !stored?.email || !stored?.token) {
       return json({ error: 'no credentials available (viewer not connected and no stored creds)' }, 401);
     }
-    /* anonymous reads stay inside the published desk projects (DESK_PROJECTS
-       + admin-added extras) */
-    if (!(await deskProjects()).has(key.split('-')[0])) {
-      return json({ error: 'issue not in a published desk project' }, 403);
-    }
+    /* publish-scope enforcement moved to the per-issue gate below: the
+       KEY prefix alone cannot express the ID-based allowlist a later
+       Jira key rename relies on, so the gate that sees the FETCHED
+       issue's project key AND id is the single enforcement point (same
+       trust level the plain ?url= proxy always had). */
     authHeader = 'Basic ' + btoa(stored.email + ':' + stored.token);
     domain = stored.domain;
   }
@@ -697,7 +712,7 @@ export async function handleDeskAttachCmd(u: URL, request: Request): Promise<Res
   const base = domain.replace(/\/+$/, '');
 
   const resp = await fetch(base + '/rest/api/3/issue/' + encodeURIComponent(key) +
-    '?fields=attachment,comment,security,labels,project', {
+    '?fields=attachment,comment,security,labels,issuetype,project', {
     method: 'GET',
     headers: {
       'Authorization': authHeader,
@@ -977,11 +992,10 @@ export async function handleDeskSlaCmd(u: URL, request: Request): Promise<Respon
     if (!stored?.domain || !stored?.email || !stored?.token) {
       return json({ error: 'no credentials available (viewer not connected and no stored creds)' }, 401);
     }
-    /* anonymous reads stay inside the published desk projects (DESK_PROJECTS
-       + admin-added extras) */
-    if (!(await deskProjects()).has(key.split('-')[0])) {
-      return json({ error: 'issue not in a published desk project' }, 403);
-    }
+    /* publish-scope enforcement moved to the per-issue gate below —
+       same reason as handleDeskAttachCmd: the ID-based allowlist must
+       survive a Jira project-key rename, and the fetched fields carry
+       the authoritative project key + id. */
     authHeader = 'Basic ' + btoa(stored.email + ':' + stored.token);
     domain = stored.domain;
   }
@@ -1004,7 +1018,7 @@ export async function handleDeskSlaCmd(u: URL, request: Request): Promise<Respon
     let deny: string | null;
     try {
       const chk = await fetch(base + '/rest/api/3/issue/' + encodeURIComponent(key) +
-        '?fields=security,labels,project', { method: 'GET', headers: jh, redirect: 'follow', signal: AbortSignal.timeout(30_000) });
+        '?fields=security,labels,issuetype,project', { method: 'GET', headers: jh, redirect: 'follow', signal: AbortSignal.timeout(30_000) });
       if (!chk.ok) deny = 'issue could not be verified for anonymous access';
       else deny = anonIssueAllowed((await chk.json())?.fields, await deskProjects());
     } catch {

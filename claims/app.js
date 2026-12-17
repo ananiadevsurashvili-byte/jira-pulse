@@ -42,16 +42,22 @@ const GOOGLE_CLIENT_ID = '671098966570-21bp1aeud5o2glbjsliif3foi6n71gmh.apps.goo
 
 const JIRA_DOMAIN = 'caucasusauto.atlassian.net';   /* link base for issue keys */
 const CLAIMS_PROJECT_DEFAULT = 'FNS';                 /* Service-Desk project key */
-const LS_CLAIMS_PROJECT = 'fn_project_v2';              /* ?project= override persists here */
+/* v3 rename-safety (17 Dec): the saved ?project= override lives in a NEW
+   localStorage key, so every browser whose v2 slot still holds 'FNS'
+   after a Jira project-key rename simply falls through to the default —
+   no manual localStorage cleanup, no ?project= re-entry. The selector
+   also accepts numeric Jira PROJECT IDs (relay: desk:allow + JQL), so
+   the cutover can pin the ID form and survive any later key rename. */
+const LS_CLAIMS_PROJECT = 'fn_project_v3';              /* ?project= override persists here */
 const CLAIMS_PROJECT = (() => {
   try {
     const qp = (new URLSearchParams(location.search).get('project') || '').trim().toUpperCase();
-    if (/^[A-Z][A-Z0-9_]{1,9}$/.test(qp)) {
+    if (/^(?:[A-Z][A-Z0-9_]{1,9}|\d{1,10})$/.test(qp)) {
       localStorage.setItem(LS_CLAIMS_PROJECT, qp);
       return qp;
     }
     const saved = (localStorage.getItem(LS_CLAIMS_PROJECT) || '').trim().toUpperCase();
-    if (/^[A-Z][A-Z0-9_]{1,9}$/.test(saved)) return saved;
+    if (/^(?:[A-Z][A-Z0-9_]{1,9}|\d{1,10})$/.test(saved)) return saved;
   } catch (_) { /* non-fatal */ }
   return CLAIMS_PROJECT_DEFAULT;
 })();

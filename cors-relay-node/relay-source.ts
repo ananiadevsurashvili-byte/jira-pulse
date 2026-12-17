@@ -579,7 +579,9 @@ async function route(request: Request): Promise<Response> {
         if (!(await adminAuthed(request))) return json({ error: 'admin auth required' }, 401);
         const body = await request.json().catch(() => null);
         const project = String(body?.project || '').trim().toUpperCase();
-        if (!/^[A-Z][A-Z0-9_]{1,9}$/.test(project)) {
+        /* both selector forms: letter-started project KEY or numeric Jira
+           project id — publishing the ID survives any future key rename */
+        if (!/^([A-Z][A-Z0-9_]{1,9}|\d{1,10})$/.test(project)) {
           return json({ error: 'invalid project key' }, 400);
         }
         let set = new Set<string>();
@@ -1199,7 +1201,13 @@ async function storedCredsForHost(host: string): Promise<{ auth: string; base: s
    array aligned with ?cmd=deskAttach, whose commentIndex values refer to
    Jira's FULL comment list. */
 async function anonIssueGet(request: Request, targetUrl: URL, key: string): Promise<Response> {
-  const [creds, allowed] = await Promise.all([storedCredsForHost(targetUrl.hostname), publishedProjects()]);
+  /* the deny-set is the UNION of published desk projects (admin-curated
+     desk allowlist) and board-published projects: the desk pages read
+     single issues and attachment thumbs through THIS proxy too, and the
+     desk allowlist admits both selector forms (key + numeric id), which
+     keeps every claim path working after a project-key rename. */
+  const [creds, pub, desk] = await Promise.all([storedCredsForHost(targetUrl.hostname), publishedProjects(), deskProjects()]);
+  const allowed = new Set([...pub, ...desk]);
   if (!creds) return json({ error: 'no credentials available (viewer not connected and no stored creds)' }, 401);
   /* Phase 2.2: anonymous stored-cred reads require an org session when the
      enforcement flag is ON (fail closed; legacy mode keeps working). */
@@ -1214,7 +1222,9 @@ async function anonIssueGet(request: Request, targetUrl: URL, key: string): Prom
      read fields.project.key === undefined and rejected legitimate issues. */
   const up = new URL(targetUrl.toString());
   const fl = (up.searchParams.get('fields') || '').split(',').map((s) => s.trim()).filter(Boolean);
-  for (const need of ['project', 'security', 'labels']) {
+  /* 'issuetype' joins the forced set: the per-issue gate drops
+     sensitive-case types (Jira issuetype 11633) before anything ships */
+  for (const need of ['project', 'security', 'labels', 'issuetype']) {
     if (!fl.includes(need)) fl.push(need);
   }
   up.searchParams.set('fields', fl.join(','));
@@ -1264,7 +1274,9 @@ async function anonIssueGet(request: Request, targetUrl: URL, key: string): Prom
    carry no security level, and actually reference this attachment id — only
    then is the binary streamed with the stored read-only creds. */
 async function anonAttachmentGet(request: Request, targetUrl: URL, jpKey: string, attId: string): Promise<Response> {
-  const [creds, allowed] = await Promise.all([storedCredsForHost(targetUrl.hostname), publishedProjects()]);
+  /* same union as anonIssueGet (desk page thumbs ride this gate too) */
+  const [creds, pub, desk] = await Promise.all([storedCredsForHost(targetUrl.hostname), publishedProjects(), deskProjects()]);
+  const allowed = new Set([...pub, ...desk]);
   if (!creds) return json({ error: 'no credentials available (viewer not connected and no stored creds)' }, 401);
   /* Phase 2.2: same org-session requirement as the single-issue read. */
   const gate = await anonSessionGate(request);
@@ -1272,7 +1284,7 @@ async function anonAttachmentGet(request: Request, targetUrl: URL, jpKey: string
   const jh = { 'authorization': creds.auth, 'accept': 'application/json', 'user-agent': 'JiraPulse-Relay/1.0' };
   let resp: Response;
   try {
-    resp = await fetch(`${creds.base}/rest/api/3/issue/${encodeURIComponent(jpKey)}?fields=project,security,labels,attachment`, {
+    resp = await fetch(`${creds.base}/rest/api/3/issue/${encodeURIComponent(jpKey)}?fields=project,security,labels,issuetype,attachment`, {
       method: 'GET', headers: jh, redirect: 'follow', signal: AbortSignal.timeout(30_000),
     });
   } catch (e) {

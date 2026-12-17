@@ -4,7 +4,7 @@
    Auth: admin-whitelist (Google GSI or email code) → relay ?cmd=desk + lgPing/lgStats
    Metrics: KPIs, canvas charts, per-user & per-direction leaderboards, login activity.
    The project key defaults to CLAIMS_PROJECT_DEFAULT; /claims/admin/?project=<KEY>
-   overrides it and persists to localStorage (fn_project_v1). */
+   overrides it and persists to localStorage (fn_project_v3). */
 
 /* ═══ 1. Constants & state ═══ */
 const PUB_RELAY = '/api/';   /* backend: same-origin k8s ingress route (separate Deployment) */
@@ -13,16 +13,19 @@ const GOOGLE_CLIENT_ID = '671098966570-21bp1aeud5o2glbjsliif3foi6n71gmh.apps.goo
 const JIRA_DOMAIN = 'caucasusauto.atlassian.net';
 const JIRA_BASE = 'https://' + JIRA_DOMAIN + '/browse/';
 const CLAIMS_PROJECT_DEFAULT = 'FNS';
-const LS_CLAIMS_PROJECT = 'fn_project_v2';   /* shared with claims/app.js */
+/* v3 rename-safety (17 Dec): see claims/app.js — the v2-era saved 'FNS'
+   is ignored, numeric project IDs are accepted, default stays FNS until
+   the agreed cutover. */
+const LS_CLAIMS_PROJECT = 'fn_project_v3';   /* shared with claims/app.js */
 const CLAIMS_PROJECT = (() => {
   try {
     const qp = (new URLSearchParams(location.search).get('project') || '').trim().toUpperCase();
-    if (/^[A-Z][A-Z0-9_]{1,9}$/.test(qp)) {
+    if (/^(?:[A-Z][A-Z0-9_]{1,9}|\d{1,10})$/.test(qp)) {
       localStorage.setItem(LS_CLAIMS_PROJECT, qp);
       return qp;
     }
     const saved = (localStorage.getItem(LS_CLAIMS_PROJECT) || '').trim().toUpperCase();
-    if (/^[A-Z][A-Z0-9_]{1,9}$/.test(saved)) return saved;
+    if (/^(?:[A-Z][A-Z0-9_]{1,9}|\d{1,10})$/.test(saved)) return saved;
   } catch (_) { /* non-fatal */ }
   return CLAIMS_PROJECT_DEFAULT;
 })();

@@ -630,6 +630,190 @@ async function testDeskCoalesce() {
   assert.ok(bodies[1].cached === true && bodies[2].cached === true, 'joiners arrive via the single-flight gate');
   assert.ok(bodies[1].ok === true && bodies[2].ok === true, 'joiner payloads ok');
 }
+/* ── 5g. sensitive issue types never ship in stored-cred responses ─────
+   Staging prep (17 Dec): the claims desk carries two TEST records whose
+   Jira task type is 11633 and which carry NO Internal label. The
+   Jira-less viewer path (org session + stored integration credentials)
+   must not return such records AT ALL — not in the list, not in issue
+   detail, not inside comments or attachments, not in SLA probing.
+   Hiding them in the UI would be insufficient. */
+async function testSensitiveCases() {
+  console.log('\n[5g] sensitive cases — Jira type 11633 never leaves the relay');
+  const seedSensitive = () => {
+    resetState(); seedStandardWorld();
+    const sensitiveRow = (key: string) => ({
+      key,
+      fields: {
+        summary: 'sensitive test record', status: { name: 'Open' },
+        project: { key: 'LOG' }, security: null, labels: [],
+        issuetype: { id: '11633', name: 'Sensitive case' },
+        created: 1, updated: 1, comment: { comments: [] },
+      },
+    });
+    upstream.routes.set('test.atlassian.net/rest/api/3/search/jql', () => ({
+      status: 200, json: { issues: [
+        { key: 'LOG-1', fields: { summary: 's', status: { name: 'Open' }, project: { key: 'LOG' }, security: null, labels: [], created: 1, updated: 1, comment: { comments: [] } } },
+        sensitiveRow('LOG-10'),
+        sensitiveRow('LOG-12'),
+      ], total: 3, isLast: true },
+    }));
+    upstream.routes.set('test.atlassian.net/rest/api/3/issue/LOG-10', () => ({
+      status: 200, json: {
+        key: 'LOG-10',
+        fields: {
+          summary: 'sensitive test record', project: { key: 'LOG' }, security: null, labels: [],
+          issuetype: { id: '11633', name: 'Sensitive case' },
+          comment: { comments: [
+            { id: 'c1', body: { type: 'doc', version: 1, content: [] }, author: { displayName: 'a' }, created: '' },
+          ] },
+          attachment: [{ id: 'att1', filename: 'secret.jpg', mimeType: 'image/jpeg' }],
+        },
+      },
+    }));
+    upstream.routes.set('test.atlassian.net/rest/api/3/issue/LOG-1', () => ({
+      status: 200, json: {
+        key: 'LOG-1', fields: {
+          project: { key: 'LOG' }, security: null, labels: [],
+          issuetype: { id: '205', name: 'Task' }, attachment: [], comment: { comments: [] },
+          customfield_10016: 3600,
+        },
+      },
+    }));
+    upstream.routes.set('test.atlassian.net/rest/servicedeskapi/request/LOG-1/sla', () => ({
+      status: 200, json: { values: [] },
+    }));
+  };
+  /* the "Jira-less account" runtime shape: NO Authorization header — the
+     stored integration credentials answer under the wire. Both policy
+     modes must block sensitive rows identically:
+       - legacy mode (flag OFF): no session at all
+       - enforced mode (flag ON): a VALID org session only        */
+  for (const enforced of [false, true]) {
+    seedSensitive();
+    const hdrs: Record<string, string> = {};
+    if (enforced) {
+      await R.setEnforceFlag(true);
+      hdrs['x-jp-session'] = await R.mintSession(VIEWER_EMAIL, 'email');
+      console.log('  · enforcement ON (valid org session, stored creds)');
+    } else {
+      await R.setEnforceFlag(false);
+      console.log('  · legacy mode (no credentials presented)');
+    }
+
+    /* 1) LIST: sensitive rows must not appear in the desk payload */
+    const deskRes = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net', { headers: hdrs });
+    assert.equal(deskRes.status, 200, 'desk list must stay 200 (got ' + deskRes.status + ')');
+    const deskBody = await deskRes.json() as any;
+    const keys = (deskBody.issues || []).map((i: any) => i.key);
+    for (const s of ['LOG-10', 'LOG-12']) {
+      assert.ok(!keys.includes(s), `sensitive record ${s} must NOT appear in the desk list (keys: ${JSON.stringify(keys)})`);
+    }
+    assert.ok(keys.includes('LOG-1'), 'the clean row must stay servable');
+
+    /* 2) ISSUE DETAIL (plain ?url= proxy): sensitive issue → 403 */
+    const det = await handlerUrl('?url=' + encodeURIComponent(JIRA + '/rest/api/3/issue/LOG-10?fields=summary'), { headers: hdrs });
+    assert.equal(det.status, 403, `sensitive detail must be 403 (mode=${enforced ? 'session' : 'legacy'}, got ${det.status})`);
+
+    /* 3) COMMENTS/ATTACHMENTS: deskAttach of a sensitive issue → 403 */
+    const att = await handlerUrl('?cmd=deskAttach&key=LOG-10&domain=test.atlassian.net', { headers: hdrs });
+    assert.equal(att.status, 403, 'sensitive issue comments/attachments must be 403');
+    /* positive control: a clean issue's attachments stay available */
+    const attOk = await handlerUrl('?cmd=deskAttach&key=LOG-1&domain=test.atlassian.net', { headers: hdrs });
+    assert.equal(attOk.status, 200, 'clean issue attachments must stay available');
+
+    /* 4) SLA probing: deskSla of a sensitive issue → 403 */
+    const sla = await handlerUrl('?cmd=deskSla&key=LOG-10&domain=test.atlassian.net', { headers: hdrs });
+    assert.equal(sla.status, 403, 'sensitive issue SLA must be 403');
+  }
+  await R.setEnforceFlag(false);
+}
+
+/* ── 5h. numeric project IDs ────────────────────────────────────────────
+   Claims will switch its selector from the FNS key to the Jira PROJECT
+   ID (12097) so a future key rename cannot orphan saved browser state.
+   The relay learns both selector forms: letter-started keys and numeric
+   IDs in ?cmd=desk and ?cmd=desk:allow, and the per-issue gate accepts
+   either the key prefix or the fetched project.id. */
+async function testNumericProjectIds() {
+  console.log('\n[5h] numeric project IDs — desk list, per-issue gates, desk:allow');
+  resetState(); seedStandardWorld();
+  await R.setEnforceFlag(false);
+  /* publish the ID form exactly as an admin would */
+  blobMock.store.set('jirapulse_publish_admin_v1', 'secret-admin-token-1');
+  const allow = await handlerUrl('?cmd=desk:allow', {
+    method: 'POST', headers: { 'x-jp-admin': 'secret-admin-token-1', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project: '12097' }),
+  });
+  assert.equal(allow.status, 200, 'desk:allow must accept a numeric project id');
+  assert.ok(((await allow.json()) as any).deskProjects.includes('12097'));
+  const bad = await handlerUrl('?cmd=desk:allow', {
+    method: 'POST', headers: { 'x-jp-admin': 'secret-admin-token-1', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project: 'no spaces here' }),
+  });
+  assert.equal(bad.status, 400, 'desk:allow must reject malformed selectors');
+  const noAuth = await handlerUrl('?cmd=desk:allow', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project: 'CLM' }),
+  });
+  assert.equal(noAuth.status, 401, 'desk:allow stays admin-only');
+
+  upstream.routes.set('test.atlassian.net/rest/api/3/field', () => ({ status: 200, json: [] }));
+  upstream.routes.set('test.atlassian.net/rest/api/3/search/jql', () => ({
+    status: 200, json: { issues: [
+      { key: 'FNS-416', fields: { summary: 'claim', status: { name: 'Open' }, project: { key: 'FNS', id: '12097' }, security: null, labels: [], issuetype: { id: '205', name: 'Task' }, created: 1, updated: 1, comment: { comments: [] } } },
+    ], total: 1, isLast: true },
+  }));
+  upstream.routes.set('test.atlassian.net/rest/api/3/issue/FNS-416', () => ({
+    status: 200, json: {
+      key: 'FNS-416', fields: {
+        project: { key: 'FNS', id: '12097' }, security: null, labels: [],
+        issuetype: { id: '205', name: 'Task' }, attachment: [], comment: { comments: [] },
+        customfield_10016: 3600,
+      },
+    },
+  }));
+  upstream.routes.set('test.atlassian.net/rest/servicedeskapi/request/FNS-416/sla', () => ({
+    status: 200, json: { values: [] },
+  }));
+
+  /* LIST by the numeric project id — the FNS KEY prefix is NOT allowlisted */
+  const list = await handlerUrl('?cmd=desk&project=12097&domain=test.atlassian.net');
+  assert.equal(list.status, 200, 'desk list by numeric project id must be 200 (got ' + list.status + ')');
+  assert.equal(((await list.json()) as any).issues.length, 1, 'id-selected list returns the claim');
+  const denied = await handlerUrl('?cmd=desk&project=424242424&domain=test.atlassian.net');
+  assert.equal(denied.status, 403, 'a non-published numeric id must be 403');
+
+  /* per-issue gates: the fetched project.id (12097) matches the allowlist
+     even though the issue KEY prefix (FNS) does not */
+  const att = await handlerUrl('?cmd=deskAttach&key=FNS-416&domain=test.atlassian.net');
+  assert.equal(att.status, 200, 'deskAttach must pass via fields.project.id (got ' + att.status + ')');
+  const sla = await handlerUrl('?cmd=deskSla&key=FNS-416&domain=test.atlassian.net');
+  assert.equal(sla.status, 200, 'deskSla must pass via fields.project.id (got ' + sla.status + ')');
+  const det = await handlerUrl('?url=' + encodeURIComponent(JIRA + '/rest/api/3/issue/FNS-416?fields=summary'));
+  assert.equal(det.status, 200, 'anonymous detail must pass via fields.project.id (got ' + det.status + ')');
+  const unpub = await handlerUrl('?cmd=deskAttach&key=FNS-999&domain=test.atlassian.net');
+  assert.ok(unpub.status === 403 || unpub.status === 404, 'unpublished-project issues must stay denied (got ' + unpub.status + ')');
+}
+
+/* ── 5i. claims rename forward-safety (browser cleanup not needed) ──────
+   /claims/ and /claims/admin/ keep running on FNS today. The saved
+   ?project= override key is bumped to fn_project_v3 (old FNS pins from
+   the v2 era are simply ignored), the ?project= regex accepts numeric
+   selectors, and the default stays FNS until the agreed cutover. */
+async function testClaimProjectForwardSafe() {
+  console.log('\n[5i] claims forward-safety — LS v3 bump + numeric ?project=, default stays FNS');
+  const SEL = '/^(?:[A-Z][A-Z0-9_]{1,9}|\\d{1,10})$/';
+  for (const p of [join('claims', 'app.js'), join('claims', 'admin', 'admin-app.js')]) {
+    const src = readFileSync(join(ROOT, p), 'utf8');
+    assert.ok(src.includes("'fn_project_v3'"), p + ' must use the v3 saved-project key');
+    assert.ok(!src.includes("'fn_project_v2'") && !src.includes("'fn_project_v1'"), p + ' must not reference old v1/v2 saved-key versions');
+    assert.ok(src.includes("CLAIMS_PROJECT_DEFAULT = 'FNS'"), p + ' default must stay FNS until the agreed cutover');
+    const uses = src.split(SEL).length - 1;
+    assert.ok(uses >= 2, p + ' must validate ?project= with the numeric-selector regex in both spots (found ' + uses + ')');
+    assert.ok(!/\/\^\[A-Z\]\[A-Z0-9_\]\{1,9\}\$\//.test(src), p + ' must keep no letter-only selector regex behind');
+  }
+}
+
 /* ════════════════════════ 6. Phase 4 ═════════════════════════════════ */
 async function testPhase4() {
   console.log('\n[6] Phase 4 — rate-limit identity, timeouts, headers, SRI');
@@ -1559,6 +1743,9 @@ await test('Desk self-heal — transient upstream 503 retried once, then 200', t
 await test('Desk self-heal — hard upstream 400 → 502 with diagnosable detail', testDeskHardFailDetail);
 await test('Desk stale-serve — expired cache inside 4h served instantly + background re-sync', testDeskStaleServeAndBgRefresh);
 await test('Desk thundering-herd — parallel anon syncs coalesce into one', testDeskCoalesce);
+await test('Sensitive cases — Jira type 11633 never ships in any stored-cred path', testSensitiveCases);
+await test('Numeric project IDs — desk list, per-issue gates, desk:allow', testNumericProjectIds);
+await test('Claims rename forward-safety — LS v3 bump + numeric ?project=, default stays FNS', testClaimProjectForwardSafe);
 await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4);
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);
