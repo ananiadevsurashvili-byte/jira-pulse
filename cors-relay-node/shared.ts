@@ -25,7 +25,12 @@ export const DESK_FIELDS_BASE = "summary,description,status,resolution,resolutio
    pages; caching the finished result (even very briefly) makes page
    revisits and multi-viewer bursts near-instant. Freshness remains
    viewer-controlled: ?fresh=1 bypasses and re-syncs. */
-export const DESK_CACHE_KEY = "jirapulse_desk_cache_v4";
+/* v5 (17 Dec): pre-fix v4 blobs were cached WITHOUT the issuetype field,
+   so their rows cannot be re-screened for sensitive-case types after the
+   gate went live — stale v4 entries may still contain type-11633 records.
+   Bumping the version makes every old blob unreachable in one stroke and
+   the first post-deploy viewer rebuilds the cache from Jira (screened). */
+export const DESK_CACHE_KEY = "jirapulse_desk_cache_v5";
 /* Anonymous (viewer-without-creds) desk-family reads are restricted to these
    project keys — the stored read-only creds must not become a loophole for
    enumerating other Jira/JSM projects. The logistics desk and its admin both

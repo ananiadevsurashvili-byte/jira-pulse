@@ -58,7 +58,7 @@ const R: any = await import('./_combined.ts');
 const CREDS_KEY = R.CREDS_KEY as string;
 const PUB_KEY = R.PUB_KEY as string;
 const BOARD_CACHE_KEY = 'jirapulse_board_cache_v2';
-const DESK_CACHE_KEY = 'jirapulse_desk_cache_v4';
+const DESK_CACHE_KEY = 'jirapulse_desk_cache_v5';
 const JIRA = 'https://test.atlassian.net';
 const RELAY = 'https://jirapulse-test.caucasusauto.com/api/';
 const ADMIN_EMAIL = 'anania.devsurashvili@caucasusauto.com';
@@ -812,6 +812,85 @@ async function testClaimProjectForwardSafe() {
     assert.ok(uses >= 2, p + ' must validate ?project= with the numeric-selector regex in both spots (found ' + uses + ')');
     assert.ok(!/\/\^\[A-Z\]\[A-Z0-9_\]\{1,9\}\$\//.test(src), p + ' must keep no letter-only selector regex behind');
   }
+}
+
+/* ── 5j. desk cache isolation (old v4 blobs unreachable) ───────────────
+   Pre-fix v4 cache entries were built WITHOUT the issuetype field, so
+   their rows cannot be re-screened post-fix. The key version bump must
+   make every stale v4 blob unreachable — no re-serving of rows that may
+   contain sensitive-case records. */
+async function testDeskCacheIsolation() {
+  console.log('\n[5j] desk cache isolation — old v4 blobs unreachable');
+  resetState(); seedStandardWorld();
+  await R.setEnforceFlag(false);
+  /* poison plausible v4 slot spellings: if the serve path ever reads one,
+     the MARKER would leak into the response */
+  blobMock.store.set('jirapulse_desk_cache_v4:anon:LOG:all', {
+    ts: Date.now(),
+    data: { issues: [{ key: 'LOG-10', summary: 'V4-MARKER', status: { name: 'Open' } }], total: 1 },
+  });
+  blobMock.store.set('jirapulse_desk_cache_v5:anon:LOG:all', {
+    ts: Date.now() - 11 * 60 * 1000,   /* 11 min > the 10-min desk TTL (stale-serve window) */
+    data: { issues: [{ key: 'LOG-9', summary: 'STALE-V5-MARKER', status: { name: 'Open' } }], total: 1 },
+  });
+  upstream.routes.set('test.atlassian.net/rest/api/3/search/jql', () => ({
+    status: 200, json: { issues: [
+      { key: 'LOG-1', fields: { summary: 'clean row', status: { name: 'Open' }, project: { key: 'LOG' }, security: null, labels: [], issuetype: { id: '205', name: 'Task' }, created: 1, updated: 1, comment: { comments: [] } } },
+      { key: 'LOG-15', fields: { summary: 'cached-era sensitive row', status: { name: 'Open' }, project: { key: 'LOG' }, security: null, labels: [], issuetype: { id: '11633', name: 'Sensitive case' }, created: 1, updated: 1, comment: { comments: [] } } },
+    ], total: 2, isLast: true },
+  }));
+  const res = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
+  assert.equal(res.status, 200);
+  const text = JSON.stringify(await res.json());
+  assert.ok(!text.includes('V4-MARKER'), 'old v4 blob must be unreachable after the version bump');
+  assert.ok(!text.includes('STALE-V5-MARKER'), 'stale post-bump entries must not be served after TTL');
+  assert.ok(!text.includes('cached-era sensitive row'), 'a sensitive row on a fresh upstream page must drop');
+  assert.ok(text.includes('clean row'), 'desk must serve fresh screened rows');
+}
+
+/* ── 5k. allowlist union scoping ────────────────────────────────────────
+   The ?url= gates now accept board-published ∪ desk-allowlisted projects;
+   NOTHING ELSE may pass. deskAttach/deskSla stay desk-only. */
+async function testAllowlistUnionScoping() {
+  console.log('\n[5k] allowlist union scoping — board ∪ desk, nothing else');
+  resetState(); seedStandardWorld();          /* desk = {LOG}, published board project = ABC */
+  await R.setEnforceFlag(false);
+  upstream.routes.set('test.atlassian.net/rest/api/3/issue/KPD-1', () => ({
+    status: 200, json: {
+      key: 'KPD-1', fields: {
+        summary: 'foreign project issue', project: { key: 'KPD' }, security: null, labels: [],
+        issuetype: { id: '205', name: 'Task' }, attachment: [], comment: { comments: [] },
+      },
+    },
+  }));
+  upstream.routes.set('test.atlassian.net/rest/api/3/issue/LOG-1', () => ({
+    status: 200, json: {
+      key: 'LOG-1', fields: {
+        summary: 'l', project: { key: 'LOG' }, security: null, labels: [],
+        issuetype: { id: '205', name: 'Task' }, attachment: [], comment: { comments: [] },
+      },
+    },
+  }));
+
+  /* board-published ABC: single-issue reads stay 200 (unchanged design) */
+  const abc = await handlerUrl('?url=' + encodeURIComponent(JIRA + '/rest/api/3/issue/ABC-1?fields=summary'));
+  assert.equal(abc.status, 200, 'board-published project detail stays servable');
+  /* desk-only LOG: ?url= gains reach via the union — the SAME payload the
+     anon desk list already ships for that issue, so no new data class */
+  const log1 = await handlerUrl('?url=' + encodeURIComponent(JIRA + '/rest/api/3/issue/LOG-1?fields=summary'));
+  assert.equal(log1.status, 200, 'desk-allowlisted project detail stays servable via the union');
+  /* anything outside board ∪ desk is denied on every gate */
+  const kpd = await handlerUrl('?url=' + encodeURIComponent(JIRA + '/rest/api/3/issue/KPD-1?fields=summary'));
+  assert.equal(kpd.status, 403, 'foreign project detail must stay 403');
+  const kpdAtt = await handlerUrl('?cmd=deskAttach&key=KPD-1&domain=test.atlassian.net');
+  assert.equal(kpdAtt.status, 403, 'foreign project deskAttach must stay 403');
+  const kpdSla = await handlerUrl('?cmd=deskSla&key=KPD-1&domain=test.atlassian.net');
+  assert.equal(kpdSla.status, 403, 'foreign project deskSla must stay 403');
+  /* board-published but NOT desk-allowlisted: attach/SLA gates unchanged */
+  const abcAtt = await handlerUrl('?cmd=deskAttach&key=ABC-1&domain=test.atlassian.net');
+  assert.ok(abcAtt.status === 403 || abcAtt.status === 404, 'board-only project deskAttach must stay out of the desk scope (got ' + abcAtt.status + ')');
+  const abcSla = await handlerUrl('?cmd=deskSla&key=ABC-1&domain=test.atlassian.net');
+  assert.ok(abcSla.status === 403 || abcSla.status === 404, 'board-only project deskSla must stay out of the desk scope (got ' + abcSla.status + ')');
 }
 
 /* ════════════════════════ 6. Phase 4 ═════════════════════════════════ */
@@ -1746,6 +1825,8 @@ await test('Desk thundering-herd — parallel anon syncs coalesce into one', tes
 await test('Sensitive cases — Jira type 11633 never ships in any stored-cred path', testSensitiveCases);
 await test('Numeric project IDs — desk list, per-issue gates, desk:allow', testNumericProjectIds);
 await test('Claims rename forward-safety — LS v3 bump + numeric ?project=, default stays FNS', testClaimProjectForwardSafe);
+await test('Desk cache isolation — stale v4 blobs unreachable after the bump', testDeskCacheIsolation);
+await test('Allowlist union scoping — board ∪ desk, nothing else', testAllowlistUnionScoping);
 await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4);
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);
