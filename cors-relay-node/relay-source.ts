@@ -38,7 +38,7 @@
 import { blob } from "./blob.ts";
 import {
   CORS_HEADERS, CREDS_KEY, DESK_EXTRA_KEY, DESK_PROJECTS, ORG_EMAIL_DOMAIN, json,
-  anonIssueAllowed, commentIsPublic, sha256Hex,
+  UPSTREAM_PAGE_BYTES, anonIssueAllowed, commentIsPublic, readJsonCapped, sha256Hex,
 } from "./shared.ts";
 import { deskProjects, handleDeskAttachCmd, handleDeskCmd, handleDeskSlaCmd, resetDeskProjectsCache } from "./desk.ts";
 import {
@@ -807,11 +807,17 @@ async function handleBoardCmd(u: URL, request: Request): Promise<Response> {
         else if (resp.status === 410 || resp.status === 400) return null; // endpoint disabled / bad JQL
         else if (!resp.ok) return null;
         else {
-          let page: any;
-          try { page = await resp.json(); } catch { return null; }
-          if (Array.isArray(page.issues)) out.push(...page.issues);
-          if (page.isLast === true || !page.nextPageToken) break;
-          nextPageToken = page.nextPageToken;
+          /* 8 MB streaming cap (OOM hardening, 21 Dec): an oversize page is
+             handled exactly like a Jira 413 — shrink the page and restart */
+          const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
+          if (got?.capped) { ok = false; }
+          else if (!got) { return null; }
+          else {
+            const page = got.data;
+            if (Array.isArray(page.issues)) out.push(...page.issues);
+            if (page.isLast === true || !page.nextPageToken) break;
+            nextPageToken = page.nextPageToken;
+          }
         }
         if (!ok) break;
       }
@@ -827,8 +833,10 @@ async function handleBoardCmd(u: URL, request: Request): Promise<Response> {
     while (out.length < cap) {
       const resp = await get(`/rest/agile/1.0/board/${bid}/issue?startAt=${startAt}&maxResults=50&fields=${encodeURIComponent(SEARCH_FIELDS)}`).catch(() => null);
       if (!resp || !resp.ok) return out.length ? out : null;
-      let page: any;
-      try { page = await resp.json(); } catch { return out.length ? out : null; }
+      /* same 8 MB streaming cap — insurance for the fixed 50-row page */
+      const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
+      if (!got || got.capped) return out.length ? out : null;
+      const page = got.data;
       const vals = Array.isArray(page.issues) ? page.issues : [];
       out.push(...vals);
       const total = typeof page.total === 'number' ? page.total : null;

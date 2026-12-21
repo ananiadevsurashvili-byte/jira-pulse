@@ -47,6 +47,12 @@ envVars:
   # Service of the jirapulsevalkey release (same namespace)
   JP_VALKEY_URL: "redis://jirapulsevalkey-cai:6379/0"
   JP_SHUTDOWN_GRACE_MS: "20000"
+  # OOM hardening (21 Dec): cap the V8 old-space ~75 MB BELOW the container
+  # limit. If a memory spike ever gets past the relay's own body-size caps,
+  # V8 throws RangeError on ONE request (→ a single 500 in the logs) instead
+  # of the kernel OOM-killing the whole pod (→ every request fails + restart
+  # storm). Baseline RSS + 320 MB heap + stream buffers stays < 512 Mi.
+  NODE_OPTIONS: "--max-old-space-size=320"
 # JP_VALKEY_PASSWORD, SMTP_USER, SMTP_PASS, EMAIL_FROM, JP_SEED_ADMIN_TOKEN,
 # JP_SEED_JIRA_EMAIL, JP_SEED_JIRA_TOKEN (all from the Vault .env)
 envFrom:
@@ -78,9 +84,14 @@ lifecycle:
       command: ["sleep", "5"]
 terminationGracePeriodSeconds: 40
 
-# memory: a full-board desk sync ("All time", thousands of rows) aggregates
-# the whole Jira result set in memory before answering (hit 256Mi once and
-# got OOMKilled); 512Mi leaves ~2x headroom for such aggregations.
+# memory: full-project desk syncs aggregate the whole Jira result set in
+# memory before answering. Hit 256Mi once and got OOMKilled; 512Mi then got
+# OOMKilled AGAIN (21 Dec) — the killer was the per-page PARSE burst (a
+# 1000-row Jira page with full comment threads + descriptions), not the
+# retained rows. The relay now streams every Jira page under an 8 MB body
+# cap with 250-row pages (bounded by construction) + the V8 old-space cap
+# above converts any residual spike into a single 500, not a pod kill;
+# 512Mi is comfortable headroom for that bounded envelope.
 resources:
   requests:
     cpu: 50m

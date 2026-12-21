@@ -894,6 +894,63 @@ async function testAllowlistUnionScoping() {
   assert.ok(abcSla.status === 403 || abcSla.status === 404, 'board-only project deskSla must stay out of the desk scope (got ' + abcSla.status + ')');
 }
 
+/* ── 5l. OOM hardening — oversize Jira pages shrink instead of parsing ──
+   The 21 Dec OOMKills (both replicas): ONE 1000-row Jira page where every
+   row carries its full comment thread + description ADF + attachment meta
+   parsed whole = a wire+tree burst bigger than the pod's 512Mi budget —
+   per-page slimming never got the chance to run. The relay must
+     (a) parse every Jira page through a byte-capped streaming reader,
+     (b) treat a capped page exactly like a Jira 413 — shrink & retry,
+     (c) start the desk sync at maxResults=250 (burst bound),
+   so a sync provably cannot OOM the pod regardless of Jira page size. */
+async function testOversizePageShrink() {
+  console.log('\n[5l] OOM hardening — oversize page parsed under a body cap, then shrink & retry');
+  /* unit: the capped reader itself */
+  const small = await R.readJsonCapped(new Response('{"a":1}'), 1024);
+  assert.equal(small && small.capped, false, 'small body must parse normally');
+  assert.equal(small && (small.data as any).a, 1, 'small body data must round-trip');
+  const capped = await R.readJsonCapped(new Response('{"pad":"' + 'a'.repeat(4096) + '"}'), 1024);
+  assert.equal(capped && capped.capped, true, 'a body over the cap must be refused WITHOUT parsing');
+  const bad = await R.readJsonCapped(new Response('not-json'), 1024);
+  assert.equal(bad, null, 'malformed JSON must come back as null (never throw)');
+
+  /* integration: the desk sync survives an oversize FIRST page by shrinking */
+  resetState(); seedStandardWorld();
+  await R.setEnforceFlag(false);
+  const oversizeRow = () => ({
+    key: 'LOG-1',
+    fields: {
+      /* 9 MB of description wire — blows past the 8 MB cap on arrival */
+      summary: 'x'.repeat(9 * 1024 * 1024), status: { name: 'Open' },
+      project: { key: 'LOG' }, security: null, labels: [],
+      created: 1, updated: 1, comment: { comments: [] },
+    },
+  });
+  const okRow = () => ({
+    key: 'LOG-1',
+    fields: { summary: 'ok', status: { name: 'Open' }, project: { key: 'LOG' }, security: null, labels: [], created: 1, updated: 1, comment: { comments: [] } },
+  });
+  let saw250 = 0, sawShrunk = 0;
+  upstream.routes.set('test.atlassian.net/rest/api/3/search/jql', (u) => {
+    const mr = u.searchParams.get('maxResults');
+    if (mr === '250') { saw250++; return { status: 200, json: { issues: [oversizeRow()], total: 1, isLast: true } }; }
+    sawShrunk++;
+    return { status: 200, json: { issues: [okRow()], total: 1, isLast: true } };
+  });
+  const res = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
+  assert.equal(res.status, 200, 'the desk sync must complete despite the oversize page (got ' + res.status + ')');
+  const body = await res.json() as any;
+  assert.equal((body.issues || [])[0]?.key, 'LOG-1', 'the shrunk sync must still deliver the row');
+  assert.ok(saw250 >= 1, 'the desk sync must start optimistic at maxResults=250 (burst bound)');
+  assert.ok(sawShrunk >= 1, 'the sync must refetch at a SHRUNK page size after the capped page (sawShrunk=' + sawShrunk + ')');
+
+  /* static: the board-side search + agile fetch parse through the same
+     capped reader (2 call sites in relay-source.ts) */
+  const rsSrc = readFileSync(join(ROOT, 'cors-relay-node', 'relay-source.ts'), 'utf8');
+  const boardSites = (rsSrc.match(/readJsonCapped\(resp/g) || []).length;
+  assert.ok(boardSites >= 2, 'board searchJql AND fetchBoardIssues must parse through the capped reader (sites=' + boardSites + ')');
+}
+
 /* ════════════════════════ 6. Phase 4 ═════════════════════════════════ */
 async function testPhase4() {
   console.log('\n[6] Phase 4 — rate-limit identity, timeouts, headers, SRI');
@@ -1828,6 +1885,7 @@ await test('Numeric project IDs — desk list, per-issue gates, desk:allow', tes
 await test('Claims rename forward-safety — LS v3 bump + numeric ?project=, default stays FNS', testClaimProjectForwardSafe);
 await test('Desk cache isolation — stale v4 blobs unreachable after the bump', testDeskCacheIsolation);
 await test('Allowlist union scoping — board ∪ desk, nothing else', testAllowlistUnionScoping);
+await test('OOM hardening — oversize Jira page parsed under a body cap, then shrink & retry', testOversizePageShrink);
 await test('Phase 4 — rate-limit identity, timeouts, headers, SRI', testPhase4);
 await test('30 Nov review — H1/H2/M1/M2/M3, email_verified, runbook', test30Nov);
 await test('30 Nov round 2 — explicit OFF baseline, one email budget, timer hygiene, late-completion guard', test30NovRound2);

@@ -14,9 +14,11 @@ import {
   DESK_FIELDS_BASE,
   DESK_PROJECTS,
   SENSITIVE_ISSUETYPE_IDS,
+  UPSTREAM_PAGE_BYTES,
   anonIssueAllowed,
   commentIsPublic,
   json,
+  readJsonCapped,
 } from "./shared.ts";
 import { anonSessionGate } from "./auth.ts";
 
@@ -509,11 +511,13 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
   let jqlLastErr = '';
   async function searchJql(jql: string): Promise<any[] | null> {
     const out: any[] = [];
-    /* start optimistic: /search/jql takes maxResults up to ~1000 — that cuts
-       a full LOG sync from ~40 sequential pages to ~4, which is most of the
-       first-load wait. On 413 the shrink-and-retry below stays safe. */
-    let pageSize = 1000;
-    for (let pass = 0; pass < 4; pass++) {
+    /* optimistic 250: Jira accepts up to ~1000 rows per page, but EVERY row
+       carries its full comment thread + description ADF + attachment meta —
+       a 1000-row claims page is a 100 MB+ wire payload and parsing it whole
+       OOM-killed both pods (21 Dec alerts) before per-page slimming runs.
+       250 caps the burst ~4x; a sync of LOG's ~4k issues is ~16 pages. */
+    let pageSize = 250;
+    for (let pass = 0; pass < 5; pass++) {
       /* pass 1: read the first page just to learn `total` (and honor 413) */
       out.length = 0;   /* a shrink-retry pass must restart clean */
       jqlLastErr = '';
@@ -527,7 +531,13 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
         if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
         if (resp.status === 410 || resp.status === 400) { jqlLastErr = 'HTTP ' + resp.status; return null; }
         if (!resp.ok) { jqlLastErr = 'HTTP ' + resp.status + (upstreamNote ? ' after ' + upstreamNote : ''); return null; }
-        firstPage = await resp.json();
+        /* stream the body under an 8 MB ceiling: an oversize page parses
+           NOTHING and is handled exactly like a Jira 413 — shrink & retry.
+           This bounds the parse spike no matter how chatty the rows are. */
+        const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
+        if (got?.capped && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
+        if (!got || got.capped) { jqlLastErr = 'bad JSON payload'; return null; }
+        firstPage = got.data;
       } catch (e) {
         jqlLastErr = 'timeout/network (' + (e?.name || 'error') + ')' + (upstreamNote ? ' after ' + upstreamNote : '');
         return null;
@@ -554,8 +564,15 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
         if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
         if (resp.status === 410 || resp.status === 400) { jqlLastErr = 'HTTP ' + resp.status; return null; }
         if (!resp.ok) { jqlLastErr = 'HTTP ' + resp.status + (upstreamNote ? ' after ' + upstreamNote : ''); return null; }
-        let page: any;
-        try { page = await resp.json(); } catch { jqlLastErr = 'bad JSON payload'; return null; }
+        /* same 8 MB streaming cap as the first page: shrink-and-continue
+           keeps `out` (already-slimmed rows) and refetches this page only */
+        let page: any = null;
+        try {
+          const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
+          if (got?.capped && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
+          if (got) page = got.data;
+        } catch { page = null; }
+        if (!page) { jqlLastErr = 'bad JSON payload'; return null; }
         if (typeof page.total === 'number') jqlTotal = page.total;
         /* per-page slimming: raw material dies HERE, same as the first page */
         for (const raw of (Array.isArray(page.issues) ? page.issues : [])) {

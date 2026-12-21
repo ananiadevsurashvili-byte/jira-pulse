@@ -100,6 +100,55 @@ export function anonIssueAllowed(fields: any, allowed: Set<string>): string | nu
   return null;
 }
 
+/* ── bounded JSON body reader (OOM hardening, 21 Dec) ──────────────────
+   `resp.json()` materializes the ENTIRE upstream payload (wire string +
+   parsed tree) in one step. On a full-project desk sync Jira returns
+   pages where EVERY row carries its full comment thread, description
+   ADF and attachment metadata — one such page exceeded the pod's whole
+   memory budget and OOM-killed BOTH replicas (ContainerOOMKilled alerts
+   21 Dec) before per-page slimming ever got a chance to run.
+   readJsonCapped() streams the body under a hard byte ceiling instead:
+     { capped:false, data }  body ≤ maxBytes, parsed JSON
+     { capped:true }         body exceeded maxBytes, NOTHING parsed —
+                             the caller treats it exactly like an HTTP
+                             413: shrink the page size and retry
+     null                    no body / malformed JSON
+   The cap makes the parse burst provably bounded no matter how large
+   Jira's pages are; an oversize page simply costs a smaller re-fetch. */
+export const UPSTREAM_PAGE_BYTES = 8 * 1024 * 1024;   /* 8 MB per Jira page */
+export async function readJsonCapped(
+  resp: Response,
+  maxBytes: number,
+): Promise<{ capped: boolean; data?: any } | null> {
+  if (!resp.body) return null;
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    let step: any;
+    try { step = await reader.read(); }
+    catch {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      return null;
+    }
+    if (step.done) break;
+    total += step.value.byteLength;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      return { capped: true };
+    }
+    chunks.push(step.value);
+  }
+  try {
+    const buf = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+    return { capped: false, data: JSON.parse(new TextDecoder('utf-8').decode(buf)) };
+  } catch {
+    return null;
+  }
+}
+
 /* One comment-visibility policy for every response backed by the stored
    integration account (30 Nov review H2): a comment may reach anonymous or
    limited consumers only when it is FULLY public — no Jira visibility
