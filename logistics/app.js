@@ -94,7 +94,7 @@ let _lgCache = null;   /* { data, ts } */
 const LS_LG_SNAPSHOT = 'lg_desk_snapshot_v1';
 /* SLA goals mirror the admin panel — fetched once from the relay, cached
    in LS so a relay hiccup never blanks the SLA column */
-const LS_LG_SLA_GOALS = 'lg_sla_goals_v1';
+const LS_LG_SLA_GOALS = 'lg_sla_goals_v1' + ':' + DESK_PROJECT;
 /* relay-observed custom field ids — sent with desk requests so the relay
    skips its own field-catalog round-trip entirely */
 const LS_LG_FIELDIDS = 'lg_desk_fieldids_v1';
@@ -785,6 +785,10 @@ function lgSignOut() {
   lgState.verified = false;
   lgState.email = '';
   lgState.codeSent = false;
+  _lgSlaQueue.length = 0;
+  _lgSlaQueued.clear();
+  _lgSlaTried.clear();
+  _lgSlaCache.clear();
   lgState.rows = [];
   lgBumpRows();   /* invalidate cached row HTML + filter memo */
   _lgPainted.n = 0;
@@ -1004,7 +1008,7 @@ async function lgFetchDeskForce(force = false, opts = {}) {
       }
     }
   }
-  const budget = (allTimeWindow || Number.isNaN(winDays) || winDays > 92) ? 75000 : 40000;
+  const budget = (allTimeWindow || Number.isNaN(winDays) || winDays > 92) ? 115000 : 75000;
   let timer = setTimeout(() => controller.abort(), budget);
   try {
     /* one quiet auto-retry when the relay answers 502/503/504: the relay
@@ -1014,13 +1018,15 @@ async function lgFetchDeskForce(force = false, opts = {}) {
     let res = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt === 1) {
-        await new Promise((resolve) => setTimeout(resolve, 900));
+        const retrySeconds = Number(res?.headers.get('Retry-After'));
+        const wait = retrySeconds > 0 ? Math.min(retrySeconds * 1000, 30000) : 900;
+        await new Promise((resolve) => setTimeout(resolve, wait + Math.floor(Math.random() * 300)));
         clearTimeout(timer);
         if (controller.signal.aborted) break;   /* user navigated away */
         timer = setTimeout(() => controller.abort(), budget);
       }
       res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
-      if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) continue;
+      if (attempt === 0 && [502,503,504].includes(res.status)) { await res.body?.cancel().catch(() => {}); continue; }
       break;
     }
     if (!res) throw new Error('Desk fetch aborted');
@@ -1038,7 +1044,7 @@ async function lgFetchDeskForce(force = false, opts = {}) {
       try { localStorage.setItem(LS_LG_FIELDIDS, JSON.stringify(data.fieldIds)); } catch (_) {}
     }
     _lgCache = { data, ts: Date.now() };
-    lgSaveSnapshot(data);   /* instant paint on the next visit */
+    if (!data.truncated) lgSaveSnapshot(data);   /* instant paint on the next visit */
     return data;   /* { ok, cmd:'desk', project, count, fetchedAt, fieldIds, issues } */
   } finally {
     clearTimeout(timer);
@@ -1096,7 +1102,7 @@ async function lgFetchSlaGoals() {
   if (_lgSlaGoalsFetch) return _lgSlaGoalsFetch;
   _lgSlaGoalsFetch = (async () => {
     try {
-      const r = await fetch(PUB_RELAY + '?cmd=sla:get', { headers: window.JPSession ? JPSession.headers() : {} });
+      const r = await fetch(PUB_RELAY + '?cmd=sla:get&project=' + encodeURIComponent(DESK_PROJECT), { headers: window.JPSession ? JPSession.headers() : {} });
       if (r.ok) {
         const j = await r.json();
         if (j && j.ok && j.goals && isFinite(j.goals.respHours) && isFinite(j.goals.resHours)) {
@@ -1946,8 +1952,18 @@ function lgRenderRows(opts) {
 /* ── task card: Jira-style full detail popup, rendered in-app ────────────
    Opens from the task key or title click. Never navigates to Jira — all
    data comes from the synced rows (relay), so it also works offline. */
+// Normalization replaces the array. Its index can be collected with it.
+const lgRowIndex = new WeakMap();
 function lgFindTask(key) {
-  return lgState.rows.find((r) => r.key === key) || null;
+  const rows = lgState.rows;
+  if (!rows?.length) return null;
+  let index = lgRowIndex.get(rows);
+  if (!index) {
+    index = new Map();
+    for (const row of rows) index.set(row.key, row);
+    lgRowIndex.set(rows, index);
+  }
+  return index.get(key) || null;
 }
 
 function lgOpenCard(key) {
@@ -2073,6 +2089,7 @@ const LG_SLA_TTL = 10 * 60 * 1000;     /* per-session cache: 10 min */
 const _lgSlaCache = new Map();         /* key → { ts, sla } */
 const _lgSlaInFlight = new Map();      /* key → Promise (dedupe concurrent) */
 const _lgSlaTried = new Set();         /* keys that returned nothing → don't refetch */
+const _lgSlaQueued = new Set();
 let _lgSlaQueue = [];                  /* pending keys for the deferred pump */
 let _lgSlaTimer = null;
 
@@ -2089,7 +2106,7 @@ async function lgFetchSla(key) {
         '&domain=' + encodeURIComponent(domain);
       const headers = Object.assign({ 'Accept': 'application/json' }, window.JPSession ? JPSession.headers() : {});
       if (conn) headers['Authorization'] = 'Basic ' + btoa(conn.email + ':' + conn.token);
-      const res = await fetch(url, { method: 'GET', headers });
+      const res = await fetch(url, { signal: globalThis.AbortSignal?.timeout?.(30000), method: 'GET', headers });
       const text = await res.text();
       let data = null;
       try { data = JSON.parse(text); } catch (_) { /* non-json */ }
@@ -2111,9 +2128,10 @@ async function lgFetchSla(key) {
    ones — the stopped/paused verdicts only exist in Jira's own data */
 function lgSlaQueueMissing(keys) {
   for (const key of keys) {
-    if (_lgSlaCache.has(key) || _lgSlaTried.has(key) || _lgSlaInFlight.has(key)) continue;
+    if (_lgSlaCache.has(key) || _lgSlaTried.has(key) || _lgSlaInFlight.has(key) || _lgSlaQueued.has(key)) continue;
     const r = lgFindTask(key);
     if (!r || (r.slaNative && !r.slaBulk)) continue;
+    _lgSlaQueued.add(key);
     _lgSlaQueue.push(key);
   }
   if (_lgSlaQueue.length && !_lgSlaTimer) {
@@ -2121,11 +2139,16 @@ function lgSlaQueueMissing(keys) {
   }
 }
 
-/* deferred pump: a few requests per tick so scrolling never stutter */
+/* Bound outstanding requests even when Jira responds slowly. */
 function lgSlaPump() {
   _lgSlaTimer = null;
-  const batch = _lgSlaQueue.splice(0, 4);
-  if (!batch.length) return;
+  const available = 4 - _lgSlaInFlight.size;
+  if (available <= 0) {
+    if (_lgSlaQueue.length) _lgSlaTimer = setTimeout(lgSlaPump, 120);
+    return;
+  }
+  const batch = _lgSlaQueue.splice(0, available);
+  for (const key of batch) _lgSlaQueued.delete(key);
   for (const key of batch) {
     lgFetchSla(key).then((sla) => {
       if (!sla) return;
@@ -2457,6 +2480,10 @@ async function lgLoadCardAttachments(key) {
 /* ── load pipeline ─────────────────────────────────────────────────── */
 /* apply a desk payload to the table (shared by snapshot restore + live fetch) */
 function lgApplyData(data, opts = {}) {
+  _lgSlaQueue.length = 0;
+  _lgSlaQueued.clear();
+  _lgSlaTried.clear();
+  _lgSlaCache.clear();
   lgState.rows = lgNormalize(data);
   lgBumpRows();   /* new rows array → per-row HTML cache must revalidate */
   lgState.fieldIds = data.fieldIds || { direction: null };

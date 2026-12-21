@@ -40,12 +40,12 @@ const LS_THEME = 'jp_theme', LS_LANG = 'jp_lang';
 const LS_ADM_PERIOD = 'jp_fn_adm_period_v1';
 const LS_ADM_CHPERIOD = 'jp_fn_adm_chperiod_v1';
 const LS_ADM_FIELDIDS = 'jp_fn_fieldids_v1';
-const LS_ADM_SLA_GOALS = 'jp_fn_adm_sla_goals_v1';
+const LS_ADM_SLA_GOALS = 'jp_fn_adm_sla_goals_v1' + ':' + DESK_PROJECT;
 const ADM_LIVE_TTL = 30 * 1000;
 /* SLA goal defaults — the goals set in JSM (time to first response 2h,
-   time to resolution 30h). Non-admin surfaces use the relay-stored values;
+   time to resolution 16h). Non-admin surfaces use the relay-stored values;
    the admin keeps the last-fetched copy locally so charts render instantly. */
-const SLA_DEFAULT_GOALS = { respHours: 2, resHours: 30 };
+const SLA_DEFAULT_GOALS = { respHours: 2, resHours: 16 };
 
 /* Relay admin token for the admin-gated commands (sla:set, lgStats) — NEVER
    bundled: a hardcoded token in this public file would let anyone rewrite the
@@ -203,7 +203,7 @@ const I18N = {
     'adm.sla.adminTokenSaved': 'Admin token saved in this browser',
     'adm.sla.adminTokenBad': 'Admin token rejected — paste the current token (rotate via relay ?cmd=admin:rotate)',
     'adm.sla.legend': 'Dashed line = SLA goal · green = inside SLA, red = out of SLA',
-    'adm.sla.schedule': 'Working clock ticks Mon–Fri, 02:00–10:00 (Tbilisi) · goals are WORKING hours, not calendar hours',
+    'adm.sla.schedule': 'Working clock ticks Mon–Fri, 09:00–18:00 (Tbilisi) · goals are WORKING hours, not calendar hours',
     'adm.sla.respKpi': 'First response · SLA status',
     'adm.sla.resKpi': 'Resolution · SLA status',
     'adm.sla.respHist': 'First response · how fast replies came',
@@ -293,7 +293,7 @@ const I18N = {
     'adm.sla.adminTokenSaved': 'ადმინ ტოკენი შენახულია ამ ბრაუზერში',
     'adm.sla.adminTokenBad': 'ადმინ ტოკენი უარყოფილია — ჩასვით მოქმედი ტოკენი',
     'adm.sla.legend': 'ტაშტირებული ხაზი = SLA მიზანი · მწვანე = SLA-ში, წითელი = SLA-გარე',
-    'adm.sla.schedule': 'სამუშაო საათი ითვლება ორშ–პარ, 02:00–10:00 (თბილისი) · მიზნები სამუშაო საათებშია, არა კალენდარულში',
+    'adm.sla.schedule': 'სამუშაო საათი ითვლება ორშ–პარ, 09:00–18:00 (თბილისი) · მიზნები სამუშაო საათებშია, არა კალენდარულში',
     'adm.sla.respKpi': 'პირველი პასუხი · SLA სტატუსი',
     'adm.sla.resKpi': 'გადაწყვეტა · SLA სტატუსი',
     'adm.sla.respHist': 'პირველი პასუხი · რამდენად სწრაფად მოვიდა',
@@ -495,6 +495,10 @@ function admSignOut() {
   if (window.JPSession) JPSession.signOut(PUB_RELAY);   /* destroy the relay session too */
   closeAdmSignOut();
   try { if (googleReady()) google.accounts.id.disableAutoSelect(); } catch (e) {}
+  _admSlaQueue.length = 0;
+  _admSlaQueued.clear();
+  _admSlaTried.clear();
+  _admSlaCache.clear();
   adm.rows = []; _admCache = null; adm.countIn = 0;
   renderAdmGate(); toast(t('pub.bye'));
 }
@@ -544,13 +548,13 @@ async function fetchAdmStats() {
 }
 
 /* ═══ 9b. SLA goals (relay ?cmd=sla:get/set) + per-row SLA computation ═══
-   The goals set in JSM (first response 2h · resolution 30h) are stored on
+   The goals set in JSM (first response 2h · resolution 16h) are stored on
    the relay so the admin charts and the public task list always agree.
    Rows get: respAtMs (earliest agent reply), respMs, resMs, respState/resState
    ∈ 'in' | 'out' | 'pending' | 'overdue' | 'nodata'. */
 async function fetchAdmSlaGoals() {
   try {
-    const r = await fetch(PUB_RELAY + '?cmd=sla:get');
+    const r = await fetch(PUB_RELAY + '?cmd=sla:get&project=' + encodeURIComponent(DESK_PROJECT));
     if (!r.ok) return null;
     const j = await r.json();
     if (j && j.ok && j.goals && isFinite(j.goals.respHours) && isFinite(j.goals.resHours)) {
@@ -568,7 +572,7 @@ async function fetchAdmSlaGoals() {
 async function admSaveSlaGoals(rh, sh) {
   const tk = pubAdminToken();
   if (!tk) throw new Error(t('adm.sla.adminTokenNeeded'));
-  const r = await fetch(PUB_RELAY + '?cmd=sla:set', {
+  const r = await fetch(PUB_RELAY + '?cmd=sla:set&project=' + encodeURIComponent(DESK_PROJECT), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-jp-admin': tk },
     body: JSON.stringify({ respHours: rh, resHours: sh })
@@ -583,16 +587,16 @@ async function admSaveSlaGoals(rh, sh) {
 }
 /* ═══ SLA WORKING-HOURS CLOCK ═══
    The service desk's SLA goals are WORKING hours (first response 2h,
-   resolution 30h) and the clock ticks Mon–Fri 02:00–10:00 Tbilisi time.
+   resolution 16h) and the clock ticks Mon–Fri 09:00–18:00 Tbilisi time.
    Georgia is UTC+4 year-round (no DST), so all measurements are done in
    shifted integer math (ms + 4h then treated as UTC) — the viewer's own
    local timezone can never skew the result. */
 const SLA_TZ_OFF = 4 * 3600e3;        /* Tbilisi = UTC+4 */
-const SLA_WIN_START = 2 * 3600e3;     /* working window opens 02:00 */
-const SLA_WIN_END = 10 * 3600e3;      /* working window closes 10:00 */
+const SLA_WIN_START = 9 * 3600e3;     /* working window opens 09:00 */
+const SLA_WIN_END = 18 * 3600e3;      /* working window closes 18:00 */
 /* how much of the wall-clock span [fromMs, toMs] falls INSIDE the working
-   schedule Mon–Fri 02:00–10:00 (Tbilisi). Pure integer math — walks the
-   shifted calendar day-by-day, 8 working hours per weekday. */
+   schedule Mon–Fri 09:00–18:00 (Tbilisi). Pure integer math — walks the
+   shifted calendar day-by-day, 9 working hours per weekday. */
 function whSpanMs(fromMs, toMs) {
   if (!(toMs > fromMs)) return 0;
   const a = fromMs + SLA_TZ_OFF, b = toMs + SLA_TZ_OFF;
@@ -621,104 +625,39 @@ function whSpanMs(fromMs, toMs) {
    produces, so cells/filters/drills keep working unchanged. Verdict
    (green/red) comes from Jira's own `breached` flag, NOT from our
    working-hours re-estimate: JSM's clock is the exact one the agent view
-   shows. Ongoing cycles are ignored (a paused 0m tells nothing); the
-   working clock keeps covering open tasks. */
+   shows. Ongoing cycles use the elapsed time reported by Jira. */
 function admSlaApplyNative(r, sla) {
   if (!sla || typeof sla !== 'object') return;
-  /* NEW_SLA_FORMAT quirk (probed on this instance): COMPLETED cycles are
-     often booked a PAUSED-CLOCK SLIVER — elapsedMs 0 or a ~2-second
-     cluster (probed: 1886/1972/2100/2338/2566/2789 ms) — because the
-     goal clock was paused from the start (first stop = Resolution Set
-     stops the response clock at once; the cycle then "completes" while
-     never having run). Rendering the RAW value produced impossible "0h"
-     chips on done rows (LOG-6393/6386/6388) AND pending rows
-     (LOG-6396/6395/6390). Probed truth: NO real first reply on this desk
-     lands under 1 minute — a human cannot answer inside that band. */
-  const ARTIFACT_MS = 60e3;
-  /* any completed cycle booked under 1 minute is suspect: prefer its real
-     startMs→stopMs window when that is longer (probed LOG-6468: res booked
-     0m, window ≈ 17m; working-clock span first, wall-clock fallback for
-     settlements outside Mon–Fri 02:00–10:00). Verdict stays Jira's own
-     breached flag either way. */
-  const mk = (a) => {
-    if (!a || !a.completed) return null;
-    let ms = Number(a.elapsedMs) || 0;
-    if (ms < ARTIFACT_MS && a.stopMs && a.startMs) {
-      const w = whSpanMs(Number(a.startMs), Number(a.stopMs)) ||
-        (Number(a.stopMs) - Number(a.startMs));
-      if (w > ms) ms = w;
-    }
-    return { ms, state: a.breached ? 'out' : 'in' };
-  };
-  let resp = mk(sla.resp);
-  const res = mk(sla.res);
-  /* "Resolution: Set" is ALSO a first-response stop on this instance's
-     goal — once the task is resolved its response clock cannot run
-     further, and Jira often leaves the response cycle unsettled-or-stuck:
-     missing entirely, or completed while the clock sat paused.
-     Display rule per product: a GENUINE earlier first response
-     (>= 1m and <= resolution span) stays as-is; otherwise (missing,
-     sub-minute artifact, or later than resolution) the response field
-     shows the resolution span — red when it passes the 2h goal — so a
-     task settled on first response shows BOTH fields identical. */
-  const respGoal = ((adm.slaGoals || SLA_DEFAULT_GOALS).respHours || 2) * 3600e3;
-  const respIsArtifact = !!resp && resp.ms < ARTIFACT_MS;
-  /* the bulk payload often ships the response cycle alone (res cycle
-     missing or still uncompleted) — fall back to the row's own computed
-     created→resolved span so the Resolution-Set rule still applies */
-  const resSpan = (res && res.ms) || r.resMs || 0;
-  if (resSpan && (!resp || respIsArtifact || resp.ms > resSpan)) {
-    /* paused/unknown cycles inherit the RESOLUTION window as the effective
-       first-response stop — not the 2-second clock-sliver stop — so popup
-       timestamps and the row's respAtMs point at the real response moment */
-    const effStart = sla.res?.startMs ?? (sla.resp && sla.resp.startMs);
-    const effStop = sla.res?.stopMs ?? (sla.resp && sla.resp.stopMs);
-    resp = { ms: resSpan, state: resSpan <= respGoal ? 'in' : 'out' };
-    sla.resp = Object.assign({}, sla.resp || {
-      startMs: effStart, stopMs: effStop, goalMs: respGoal
-    }, { completed: true, breached: resp.state === 'out', elapsedMs: resSpan, startMs: effStart, stopMs: effStop });
-  } else if (respIsArtifact && !resSpan) {
-    /* artifact sliver on a NOT-yet-resolved row (probed LOG-6396/6395/6390:
-       resp slivers 2789/2091/2566ms, res cycle still uncompleted): the
-       sliver tells nothing — unset the fake completion so the chips fall
-       back to the comment clock / live working clock instead of "0h" */
-    sla.resp = Object.assign({}, sla.resp, { completed: false, elapsedMs: 0 });
-    resp = null;
-  }
-  if (resp) { r.respMs = resp.ms; r.respAtMs = Number(sla.resp.stopMs) || r.respAtMs; r.respState = resp.state; r._natResp = true; }
-  if (res) {
-    r.resMs = res.ms; r.resolvedMs = res.ms; r.resState = res.state; r._natRes = true;
-    /* mirror of the resp quirk: the chip/popup render the RAW payload —
-       patch it whenever mk() recovered a DIFFERENT span (raw 0m over a
-       real window, or a longer window under a sub-minute raw) so every
-       native consumer shows the real span (and a task resolved on first
-       response then shows BOTH fields identical). */
-    if ((Number(sla.res.elapsedMs) || 0) !== res.ms) {
-      sla.res = Object.assign({}, sla.res, { elapsedMs: res.ms });
-    }
-    /* res.stopMs is Jira's REAL settlement moment — the bulk `updated`
-       fallback is wrong for period sampling: ANY later comment/edit bumps
-       `updated`, which dragged long-resolved tasks into the "last 24h"
-       resolution sample with multi-day created→updated spans (the card
-       said "2d" in a 24h scale). Patch resolvedAt when truth lands;
-       aggregates re-run debounced so every resolvedAt consumer (KPI
-       "resolved in period" + median, per-day trend, per-user/board
-       resolved counts) picks the real timestamp up. */
-    const natResStop = Number(sla.res.stopMs) || 0;
-    if (natResStop && (!r.createdMs || natResStop >= r.createdMs)) {
-      r.resolvedAt = natResStop;
-      r.rdReal = true;
+  // JSM's verdict takes priority, including paused and sub-minute cycles.
+  for (const key of ['resp', 'res']) {
+    const cycle = sla[key];
+    if (!cycle) continue;
+    const ms = Number(cycle.elapsedMs);
+    if (!Number.isFinite(ms) || ms < 0) continue;
+    r[key + 'Ms'] = ms;
+    r[key + 'State'] = cycle.completed ? (cycle.breached ? 'out' : 'in')
+      : (cycle.breached ? 'overdue' : 'pending');
+    if (key === 'resp') {
+      r._natResp = cycle.completed;
+      if (cycle.completed && cycle.stopMs) r.respAtMs = cycle.stopMs;
+    } else {
+      r._natRes = cycle.completed;
+      if (cycle.completed) r.resolvedMs = ms;
+      if (cycle.completed && cycle.stopMs >= r.createdMs) {
+        r.resolvedAt = cycle.stopMs;
+        r.rdReal = true;
+      }
     }
   }
-  /* keep the native payload so the popup can show exact settled times
-     (nat.resp was patched above, so cells/popups stay consistent) */
-  r.slaNative = sla;
+  // A detail lookup can return just one of the two clocks.
+  r.slaNative = { ...r.slaNative, ...sla,
+    resp: sla.resp ?? r.slaNative?.resp, res: sla.res ?? r.slaNative?.res };
 }
 
 function admSlaRow(r) {
   const g = adm.slaGoals || SLA_DEFAULT_GOALS;
   const respGoal = (g.respHours || 2) * 3600e3;   /* working-ms */
-  const resGoal = (g.resHours || 30) * 3600e3;
+  const resGoal = (g.resHours || 16) * 3600e3;
   const now = Date.now();
   const rep = (r.reportName || '').toLowerCase().trim();
   let respAt = 0;
@@ -727,37 +666,13 @@ function admSlaRow(r) {
     if (c.created && (rep ? (au && au !== rep) : !!au)) { respAt = c.created; break; }
   }
   r.respAtMs = respAt || 0;
-  /* zero working-span is a REAL measurement (reply in the same evening /
-     weekend, outside Mon–Fri 02:00–10:00): fall back to the wall-clock
-     span so the response field shows the real elapsed time — e.g. a task
-     answered at resolution time shows the SAME duration in both fields,
-     red when it passes the response goal. */
-  r.respMs = respAt ? (whSpanMs(r.createdMs, respAt) || (respAt - r.createdMs)) : 0;
+  r.respMs = respAt ? whSpanMs(r.createdMs, respAt) : 0;
   r.elapsedMs = whSpanMs(r.createdMs, now);
   if (r.resolved) {
-    /* zero working-span is a REAL measurement, not missing data: tasks
-       created AND settled outside Mon–Fri 02:00–10:00 (same-evening /
-       weekend work) span no calendar working time. Fall back to the
-       wall-clock span so they land in in/out instead of the gray nodata
-       bucket that used to swallow ~40% of all resolved work. */
-    const resSpan = r.resolvedAt ? whSpanMs(r.createdMs, r.resolvedAt) : 0;
-    r.resolvedMs = r.resMs = r.resolvedAt ? (resSpan || (r.resolvedAt - r.createdMs)) : 0;
-    /* settled with NO non-reporter reply visible: the goal's stop list is
-       wide (Assignee changed · Comment for customers · Entered In Progress/
-       Work In Progress · Resolution Set) and most of those stops are NOT the
-       comment thread we hold. A settled task with a visible reply ⇒ in/out
-       from the comment; no visible reply ⇒ if the settlement was quick it's
-       covered by the resolution fallback BELOW; otherwise honest nodata,
-       NOT 'out' (native hydration lands later via admSlaApplyNative). */
-    /* Resolution Set is a first-response stop on the JSM goal: once the
-       task is resolved the response clock CANNOT run further — a task
-       resolved at +1m whose last comment lands +1h54m shows BOTH fields
-       at the resolution time (red when it passes the response goal),
-       never the slower comment time. */
-    if (r.resMs && r.respMs > r.resMs) { r.respMs = r.resMs; r.respAtMs = r.resolvedAt || 0; }
-    if (r.resMs && !r.respMs) { r.respMs = r.resMs; r.respAtMs = r.resolvedAt || 0; }
-    r.respState = r.respMs ? (r.respMs <= respGoal ? 'in' : 'out') : 'nodata';
-    r.resState = r.resMs ? (r.resMs <= resGoal ? 'in' : 'out') : 'nodata';
+    r.resolvedMs = r.resMs = r.resolvedAt ? whSpanMs(r.createdMs, r.resolvedAt) : 0;
+    if (r.resolvedAt && (!respAt || respAt > r.resolvedAt)) { r.respMs = r.resMs; r.respAtMs = r.resolvedAt; }
+    r.respState = r.respAtMs ? (r.respMs <= respGoal ? 'in' : 'out') : 'nodata';
+    r.resState = r.resolvedAt ? (r.resMs <= resGoal ? 'in' : 'out') : 'nodata';
   } else {
     /* still open: the working clock keeps running — past goal ⇒ overdue, else pending */
     r.resolvedMs = 0; r.resMs = 0;
@@ -768,6 +683,8 @@ function admSlaRow(r) {
 }
 /* formats an SLA duration (WORKING hours): "1h 24m" up to 48wh, then days */
 function admFmtSlaHours(ms) {
+  if (ms === 0) return '0m';
+  if (ms > 0 && ms < 60000) return '<1m';
   if (!(ms > 0)) return '—';
   const h = ms / 3600e3;
   if (h >= 48) return Math.round(ms / 864e5) + 'd';
@@ -910,7 +827,7 @@ async function admFetchDesk(force) {
   _admAbort = ctrl;
   /* dashboard desks query the whole desk up front — same longer budget as
      the logistics dashboard (11 Dec incident) */
-  const budget = 75000;
+  const budget = 115000;
   let timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, budget);
   try {
     const url = PUB_RELAY + '?cmd=desk&project=' + DESK_PROJECT + '&domain=' + encodeURIComponent(domain);
@@ -919,13 +836,15 @@ async function admFetchDesk(force) {
     let r = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt === 1) {
-        await new Promise((resolve) => setTimeout(resolve, 900));
+        const retrySeconds = Number(r?.headers.get('Retry-After'));
+        const wait = retrySeconds > 0 ? Math.min(retrySeconds * 1000, 30000) : 900;
+        await new Promise((resolve) => setTimeout(resolve, wait + Math.floor(Math.random() * 300)));
         clearTimeout(timer);
         if (ctrl.signal.aborted) break;   /* user navigated away */
         timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, budget);
       }
       r = await fetch(url, { signal: ctrl.signal, headers: window.JPSession ? JPSession.headers() : {} });
-      if (attempt === 0 && (r.status === 502 || r.status === 503 || r.status === 504)) continue;
+      if (attempt === 0 && [502,503,504].includes(r.status)) { await r.body?.cancel().catch(() => {}); continue; }
       break;
     }
     const text = r ? await r.text() : '';
@@ -936,7 +855,7 @@ async function admFetchDesk(force) {
         (data && (data.error || data.detail) ? ' — ' + (data.error || data.detail) : ''));
     }
     if (!data || !data.ok) throw new Error('bad relay response');
-    _admCache = { at: Date.now(), data };
+    if (!data.truncated) _admCache = { at: Date.now(), data };
     if (data.fieldIds) {
       try { localStorage.setItem(LS_ADM_FIELDIDS, JSON.stringify(data.fieldIds)); } catch (e) {}
       adm.fieldIds = { direction: data.fieldIds.direction || adm.fieldIds.direction, title: data.fieldIds.title || adm.fieldIds.title };
@@ -1032,11 +951,8 @@ function admNormalize(data) {
     if (it.fields && (it.fields.sla || it.fields.slaRes)) {
       admSlaApplyNative(row, { resp: it.fields.sla || null, res: it.fields.slaRes || null });
       delete row._natResp; delete row._natRes;
-      /* bulk native is PARTIAL: Jira's search/o-issue GET never carries the
-         first-response cycles on this instance (only servicedeskapi does) —
-         mark the row so admSlaQueueMissing still queues it for the full
-         per-issue fetch. Cleared by admSlaPump once hydration lands. */
-      row.slaBulk = true;
+      // Only settled pairs contain everything we need.
+      row.slaBulk = !(it.fields.sla?.completed && it.fields.slaRes?.completed);
       bulkSlaHits++;
     }
   }
@@ -1201,8 +1117,8 @@ function admAggregate(rows, range) {
     aggr.slaRes[r.resState] = (aggr.slaRes[r.resState] || 0) + 1;
     /* duration samples feed the "how well inside SLA" histogram — include
        ALL period-created tasks with a measured value, resolved or not */
-    if (r.respMs > 0) aggr.slaRespMsList.push(r.respMs);
-    if (r.resMs > 0) aggr.slaResMsList.push(r.resMs);
+    if (r.respState === 'in' || r.respState === 'out') aggr.slaRespMsList.push(r.respMs);
+    if (r.resState === 'in' || r.resState === 'out') aggr.slaResMsList.push(r.resMs);
     if (!aggr.slaPerDir.has(dn)) aggr.slaPerDir.set(dn, { respIn: 0, respOut: 0, resIn: 0, resOut: 0, respOverdue: 0, resOverdue: 0 });
     const sd = aggr.slaPerDir.get(dn);
     if (r.respState === 'in') sd.respIn++; else if (r.respState === 'out' || r.respState === 'overdue') sd.respOut++;
@@ -1705,21 +1621,10 @@ function admSlaBadgeCell(r) {
   const resp = natResp
     ? chip(natResp.breached ? 'out' : 'in', admFmtSlaHours(natResp.elapsedMs),
         t('adm.sla.respTitle') + ' · ' + admFmtSlaHours(natResp.elapsedMs))
-    : r.resolved && (r.respMs > 0 || r.resMs > 0)
-      /* display guarantee (global): a RESOLVED task always has a first
-         response — "Resolution Set" is a first-response stop on this
-         goal, so the resolution span IS the effective first-response
-         time. When every earlier measurement is missing the response
-         chip falls back to the resolution span (same duration, red past
-         the 2h goal) instead of an impossible "–". Open rows keep the
-         live working clock below. */
-      ? r.respMs > 0
-        ? chip(r.respState === 'nodata' ? r.resState : r.respState,
-            admFmtSlaHours(r.respMs), t('adm.sla.respTitle') + ' · ' + admFmtSlaHours(r.respMs))
-        : chip(r.resState, admFmtSlaHours(r.resMs),
-            t('adm.sla.respTitle') + ' · ' + admFmtSlaHours(r.resMs))
+    : r.resolved && (r.respState === 'in' || r.respState === 'out')
+      ? chip(r.respState, admFmtSlaHours(r.respMs), t('adm.sla.respTitle') + ' · ' + admFmtSlaHours(r.respMs))
       : r.respState === 'pending' || r.respState === 'overdue'
-        ? chip(r.respState, admFmtSlaHours(r.elapsedMs) + ' /', t('adm.sla.resRunning') + ' ' + admFmtSlaHours(r.elapsedMs))
+        ? chip(r.respState, admFmtSlaHours(r.slaNative?.resp?.elapsedMs ?? r.elapsedMs) + ' /', t('adm.sla.resRunning') + ' ' + admFmtSlaHours(r.slaNative?.resp?.elapsedMs ?? r.elapsedMs))
         : r.respState === 'nodata' || !r.respAtMs
           ? chip('nodata', '–', t('adm.sla.nodataSub'))
           : chip(r.respState, admFmtSlaHours(r.respMs), t('adm.sla.respTitle') + ' · ' + admFmtSlaHours(r.respMs));
@@ -1727,8 +1632,8 @@ function admSlaBadgeCell(r) {
     ? chip(natRes.breached ? 'out' : 'in', admFmtSlaHours(natRes.elapsedMs),
         t('adm.sla.resTitle') + ' · ' + admFmtSlaHours(natRes.elapsedMs))
     : r.resState === 'pending' || r.resState === 'overdue'
-      ? chip(r.resState, admFmtSlaHours(r.elapsedMs) + ' /', t('adm.sla.resRunning') + ' ' + admFmtSlaHours(r.elapsedMs))
-      : r.resMs > 0 ? chip(r.resState, admFmtSlaHours(r.resMs), t('adm.sla.resTitle') + ' · ' + admFmtSlaHours(r.resMs))
+      ? chip(r.resState, admFmtSlaHours(r.slaNative?.res?.elapsedMs ?? r.elapsedMs) + ' /', t('adm.sla.resRunning') + ' ' + admFmtSlaHours(r.slaNative?.res?.elapsedMs ?? r.elapsedMs))
+      : (r.resState === 'in' || r.resState === 'out') ? chip(r.resState, admFmtSlaHours(r.resMs), t('adm.sla.resTitle') + ' · ' + admFmtSlaHours(r.resMs))
       : chip('nodata', '–', t('adm.sla.nodataSub'));
   return `<td class="lg-sla-cell"><div class="lg-mini-row">${resp} ${res}</div></td>`;
 }
@@ -1784,8 +1689,8 @@ function admExportDrillExcel() {
     [t('lg.th.direction')]: r.direction || '',
     [t('lg.th.created')]: admIsoDate(r.createdMs),
     [t('lg.th.resolved')]: r.resolved && r.resolvedAt ? admIsoDate(r.resolvedAt) : '',
-    ['Response (working)']: r.respMs > 0 ? admFmtSlaHours(r.respMs) : '',
-    ['Resolution (working)']: r.resMs > 0 ? admFmtSlaHours(r.resMs) : '',
+    ['Response (working)']: ['in','out'].includes(r.respState) ? admFmtSlaHours(r.respMs) : '',
+    ['Resolution (working)']: ['in','out'].includes(r.resState) ? admFmtSlaHours(r.resMs) : '',
     [t('lg.th.sla')]: slaLbl[admSlaStateOf(r)] || '',
     ['Link']: r.href || JIRA_BASE + (r.key || ""),
   }));
@@ -2081,7 +1986,7 @@ async function admFetchSla(key) {
     try {
       const url = PUB_RELAY + '?cmd=deskSla&key=' + encodeURIComponent(key) +
         '&domain=' + encodeURIComponent(PUBLISH_DOMAIN);
-      const res = await fetch(url, { headers: Object.assign({ 'Accept': 'application/json' }, window.JPSession ? JPSession.headers() : {}) });
+      const res = await fetch(url, { signal: globalThis.AbortSignal?.timeout?.(30000), headers: Object.assign({ 'Accept': 'application/json' }, window.JPSession ? JPSession.headers() : {}) });
       const text = await res.text();
       let data = null;
       try { data = JSON.parse(text); } catch (_) { /* non-json */ }
@@ -2139,13 +2044,15 @@ function admSlaQueuePeriod() {
   if (keys.length) admSlaQueueMissing(keys);
 }
 
-/* deferred pump: a few requests per tick so scrolling never stutter.
-   6 per 120ms ≈ 50 rows/s — a full-period convergence (up to ~3.4k rows)
-   settles in ~1–2 minutes while the table stays perfectly responsive. */
+/* Bound outstanding requests even when Jira responds slowly. */
 function admSlaPump() {
   _admSlaTimer = null;
-  const batch = _admSlaQueue.splice(0, 6);
-  if (!batch.length) return;
+  const available = 4 - _admSlaInFlight.size;
+  if (available <= 0) {
+    if (_admSlaQueue.length) _admSlaTimer = setTimeout(admSlaPump, 120);
+    return;
+  }
+  const batch = _admSlaQueue.splice(0, available);
   for (const key of batch) _admSlaQueued.delete(key);
   for (const key of batch) {
     admFetchSla(key).then((sla) => {
@@ -2235,7 +2142,19 @@ function admHydrateAttachImages(rootEl) {
     });
   });
 }
-function admFindTask(key) { return (adm.rows || []).find((r) => r.key === key) || null; }
+// Normalization replaces the array. Its index can be collected with it.
+const admRowIndex = new WeakMap();
+function admFindTask(key) {
+  const rows = adm.rows;
+  if (!rows?.length) return null;
+  let index = admRowIndex.get(rows);
+  if (!index) {
+    index = new Map();
+    for (const row of rows) index.set(row.key, row);
+    admRowIndex.set(rows, index);
+  }
+  return index.get(key) || null;
+}
 
 function admOpenCard(key) {
   const task = admFindTask(key);
@@ -2316,16 +2235,12 @@ function admRenderCard() {
     : fb
       ? `<span class="lg-st-badge ${(SLA_CLS[fb.state] || 'lg-st-other')}" title="${escapeHtml(fb.title)}">${escapeHtml(fb.val)}</span>`
       : `<span class="lg-st-badge lg-st-other">–</span>`;
-  const fbResp = !nat?.resp?.completed && (r.respState !== 'nodata' && r.respAtMs)
-    ? { state: r.respState, val: admFmtSlaHours(r.respMs), title: t('adm.sla.respTitle') + ' · ' + admFmtSlaHours(r.respMs) }
-    : !nat?.resp?.completed && r.resolved && r.resMs > 0
-      /* resolved-row guarantee: same Resolution-Set rule as the table
-         cells — no "–" first response on a settled task, ever */
-      ? { state: r.resState, val: admFmtSlaHours(r.resMs), title: t('adm.sla.respTitle') + ' · ' + admFmtSlaHours(r.resMs) }
-      : null;
+  const fbResp = !nat?.resp?.completed && r.respState !== 'nodata'
+    ? { state: r.respState, val: admFmtSlaHours(nat?.resp?.elapsedMs ?? (r.respAtMs ? r.respMs : r.elapsedMs)), title: t('adm.sla.respTitle') }
+    : null;
   const fbRes = !nat?.res?.completed && (r.resState === 'pending' || r.resState === 'overdue')
-    ? { state: r.resState, val: admFmtSlaHours(r.elapsedMs) + ' /', title: t('adm.sla.resRunning') + ' ' + admFmtSlaHours(r.elapsedMs) }
-    : !nat?.res?.completed && r.resMs > 0
+    ? { state: r.resState, val: admFmtSlaHours(r.slaNative?.res?.elapsedMs ?? r.elapsedMs) + ' /', title: t('adm.sla.resRunning') + ' ' + admFmtSlaHours(r.slaNative?.res?.elapsedMs ?? r.elapsedMs) }
+    : !nat?.res?.completed && ['in', 'out'].includes(r.resState)
       ? { state: r.resState, val: admFmtSlaHours(r.resMs), title: t('adm.sla.resTitle') + ' · ' + admFmtSlaHours(r.resMs) }
       : null;
   const slaHtml =
@@ -2706,7 +2621,7 @@ const C = new Map([
     admTipBind('chSlaRespHist', (mx, my) => admHitSlaHistBar(_cv('chSlaRespHist'), mx, my, items, b.goalIdx));
   }],
   ['chSlaResHist', (a, cc) => {
-    const b = admSlaBuckets(a.slaResMsList, (adm.slaGoals.resHours || 30) * 3600e3, SLA_RES_EDGES);
+    const b = admSlaBuckets(a.slaResMsList, (adm.slaGoals.resHours || 16) * 3600e3, SLA_RES_EDGES);
     const items = b.labels.map((label, i) => ({ label, value: b.counts[i], drill: 'slaResHist:' + i }));
     admChartSlaHist('chSlaResHist', items, b.goalIdx, cc.green, cc.red);
     admSlaClickBind('chSlaResHist');
@@ -3060,6 +2975,7 @@ function admSetCount(n) {
 function admSetFetched(ms) {
   const el = $('#admFetchedAt'); if (!el) return;
   el.textContent = ms ? tReplace('adm.fetched', { t: fmtDateTime(ms) }) : '';
+  if (adm.partial) el.textContent += adm.lang === 'ka' ? ' · ⚠ არასრული მონაცემები' : ' · ⚠ Partial data';
 }
 function renderAll() {
   const range = admPeriodRange();
@@ -3125,9 +3041,14 @@ async function admLoadData() {
     await fetchAdmSlaGoals();
     admRenderSlaCard();
     const data = await admFetchDesk(false);
+    _admSlaQueue.length = 0;
+    _admSlaQueued.clear();
+    _admSlaTried.clear();
+    _admSlaCache.clear();
     adm.rows = admNormalize(data);
     adm.jqlTotal = data.jqlTotal || adm.rows.length;
-    adm.fetchedAt = Date.now();
+    adm.fetchedAt = data.fetchedAt || Date.now();
+    adm.partial = !!data.truncated;
     hide($('#admLoading'));
     renderAll();
     fetchAdmStats().then(st => renderLoginActivity(st));

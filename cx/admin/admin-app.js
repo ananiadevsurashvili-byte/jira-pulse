@@ -36,7 +36,7 @@ const LS_THEME = 'jp_theme', LS_LANG = 'jp_lang';
 const LS_ADM_PERIOD = 'jp_cx_adm_period_v1';
 const LS_ADM_CHPERIOD = 'jp_cx_adm_chperiod_v1';
 const LS_ADM_FIELDIDS = 'jp_cx_fieldids_v1';
-const LS_ADM_SLA_GOALS = 'jp_cx_adm_sla_goals_v1';
+const LS_ADM_SLA_GOALS = 'jp_cx_adm_sla_goals_v1' + ':' + DESK_PROJECT;
 const ADM_LIVE_TTL = 30 * 1000;
 /* SLA goal defaults — the goals set in JSM (time to first response 2h,
    time to resolution 30h). Non-admin surfaces use the relay-stored values;
@@ -491,6 +491,10 @@ function admSignOut() {
   if (window.JPSession) JPSession.signOut(PUB_RELAY);   /* destroy the relay session too */
   closeAdmSignOut();
   try { if (googleReady()) google.accounts.id.disableAutoSelect(); } catch (e) {}
+  _admSlaQueue.length = 0;
+  _admSlaQueued.clear();
+  _admSlaTried.clear();
+  _admSlaCache.clear();
   adm.rows = []; _admCache = null; adm.countIn = 0;
   renderAdmGate(); toast(t('pub.bye'));
 }
@@ -546,7 +550,7 @@ async function fetchAdmStats() {
    ∈ 'in' | 'out' | 'pending' | 'overdue' | 'nodata'. */
 async function fetchAdmSlaGoals() {
   try {
-    const r = await fetch(PUB_RELAY + '?cmd=sla:get');
+    const r = await fetch(PUB_RELAY + '?cmd=sla:get&project=' + encodeURIComponent(DESK_PROJECT));
     if (!r.ok) return null;
     const j = await r.json();
     if (j && j.ok && j.goals && isFinite(j.goals.respHours) && isFinite(j.goals.resHours)) {
@@ -564,7 +568,7 @@ async function fetchAdmSlaGoals() {
 async function admSaveSlaGoals(rh, sh) {
   const tk = pubAdminToken();
   if (!tk) throw new Error(t('adm.sla.adminTokenNeeded'));
-  const r = await fetch(PUB_RELAY + '?cmd=sla:set', {
+  const r = await fetch(PUB_RELAY + '?cmd=sla:set&project=' + encodeURIComponent(DESK_PROJECT), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-jp-admin': tk },
     body: JSON.stringify({ respHours: rh, resHours: sh })
@@ -906,7 +910,7 @@ async function admFetchDesk(force) {
   _admAbort = ctrl;
   /* dashboard desks query the whole desk up front — same longer budget as
      the logistics dashboard (11 Dec incident) */
-  const budget = 75000;
+  const budget = 115000;
   let timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, budget);
   try {
     const url = PUB_RELAY + '?cmd=desk&project=' + DESK_PROJECT + '&domain=' + encodeURIComponent(domain);
@@ -915,13 +919,15 @@ async function admFetchDesk(force) {
     let r = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt === 1) {
-        await new Promise((resolve) => setTimeout(resolve, 900));
+        const retrySeconds = Number(r?.headers.get('Retry-After'));
+        const wait = retrySeconds > 0 ? Math.min(retrySeconds * 1000, 30000) : 900;
+        await new Promise((resolve) => setTimeout(resolve, wait + Math.floor(Math.random() * 300)));
         clearTimeout(timer);
         if (ctrl.signal.aborted) break;   /* user navigated away */
         timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, budget);
       }
       r = await fetch(url, { signal: ctrl.signal, headers: window.JPSession ? JPSession.headers() : {} });
-      if (attempt === 0 && (r.status === 502 || r.status === 503 || r.status === 504)) continue;
+      if (attempt === 0 && [502,503,504].includes(r.status)) { await r.body?.cancel().catch(() => {}); continue; }
       break;
     }
     const text = r ? await r.text() : '';
@@ -932,7 +938,7 @@ async function admFetchDesk(force) {
         (data && (data.error || data.detail) ? ' — ' + (data.error || data.detail) : ''));
     }
     if (!data || !data.ok) throw new Error('bad relay response');
-    _admCache = { at: Date.now(), data };
+    if (!data.truncated) _admCache = { at: Date.now(), data };
     if (data.fieldIds) {
       try { localStorage.setItem(LS_ADM_FIELDIDS, JSON.stringify(data.fieldIds)); } catch (e) {}
       adm.fieldIds = { direction: data.fieldIds.direction || adm.fieldIds.direction, title: data.fieldIds.title || adm.fieldIds.title };
@@ -2077,7 +2083,7 @@ async function admFetchSla(key) {
     try {
       const url = PUB_RELAY + '?cmd=deskSla&key=' + encodeURIComponent(key) +
         '&domain=' + encodeURIComponent(PUBLISH_DOMAIN);
-      const res = await fetch(url, { headers: Object.assign({ 'Accept': 'application/json' }, window.JPSession ? JPSession.headers() : {}) });
+      const res = await fetch(url, { signal: globalThis.AbortSignal?.timeout?.(30000), headers: Object.assign({ 'Accept': 'application/json' }, window.JPSession ? JPSession.headers() : {}) });
       const text = await res.text();
       let data = null;
       try { data = JSON.parse(text); } catch (_) { /* non-json */ }
@@ -2135,13 +2141,15 @@ function admSlaQueuePeriod() {
   if (keys.length) admSlaQueueMissing(keys);
 }
 
-/* deferred pump: a few requests per tick so scrolling never stutter.
-   6 per 120ms ≈ 50 rows/s — a full-period convergence (up to ~3.4k rows)
-   settles in ~1–2 minutes while the table stays perfectly responsive. */
+/* Bound outstanding requests even when Jira responds slowly. */
 function admSlaPump() {
   _admSlaTimer = null;
-  const batch = _admSlaQueue.splice(0, 6);
-  if (!batch.length) return;
+  const available = 4 - _admSlaInFlight.size;
+  if (available <= 0) {
+    if (_admSlaQueue.length) _admSlaTimer = setTimeout(admSlaPump, 120);
+    return;
+  }
+  const batch = _admSlaQueue.splice(0, available);
   for (const key of batch) _admSlaQueued.delete(key);
   for (const key of batch) {
     admFetchSla(key).then((sla) => {
@@ -2231,7 +2239,19 @@ function admHydrateAttachImages(rootEl) {
     });
   });
 }
-function admFindTask(key) { return (adm.rows || []).find((r) => r.key === key) || null; }
+// Normalization replaces the array. Its index can be collected with it.
+const admRowIndex = new WeakMap();
+function admFindTask(key) {
+  const rows = adm.rows;
+  if (!rows?.length) return null;
+  let index = admRowIndex.get(rows);
+  if (!index) {
+    index = new Map();
+    for (const row of rows) index.set(row.key, row);
+    admRowIndex.set(rows, index);
+  }
+  return index.get(key) || null;
+}
 
 function admOpenCard(key) {
   const task = admFindTask(key);
@@ -3056,6 +3076,7 @@ function admSetCount(n) {
 function admSetFetched(ms) {
   const el = $('#admFetchedAt'); if (!el) return;
   el.textContent = ms ? tReplace('adm.fetched', { t: fmtDateTime(ms) }) : '';
+  if (adm.partial) el.textContent += adm.lang === 'ka' ? ' · ⚠ არასრული მონაცემები' : ' · ⚠ Partial data';
 }
 function renderAll() {
   const range = admPeriodRange();
@@ -3121,9 +3142,14 @@ async function admLoadData() {
     await fetchAdmSlaGoals();
     admRenderSlaCard();
     const data = await admFetchDesk(false);
+    _admSlaQueue.length = 0;
+    _admSlaQueued.clear();
+    _admSlaTried.clear();
+    _admSlaCache.clear();
     adm.rows = admNormalize(data);
     adm.jqlTotal = data.jqlTotal || adm.rows.length;
-    adm.fetchedAt = Date.now();
+    adm.fetchedAt = data.fetchedAt || Date.now();
+    adm.partial = !!data.truncated;
     hide($('#admLoading'));
     renderAll();
     fetchAdmStats().then(st => renderLoginActivity(st));

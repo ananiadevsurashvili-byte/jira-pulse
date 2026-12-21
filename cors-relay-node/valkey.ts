@@ -83,6 +83,7 @@ export class Valkey {
   private connecting: Promise<net.Socket> | null = null;
   private queue: Pending[] = [];
   private buf: Buffer = Buffer.alloc(0);
+  private bulk: { bytes: Buffer; used: number } | null = null;
   private closed = false;
 
   constructor(url: string, opts: ValkeyOptions = {}) {
@@ -108,6 +109,7 @@ export class Valkey {
   private fail(err: Error): void {
     const q = this.queue;
     this.queue = [];
+    this.bulk = null;
     this.buf = Buffer.alloc(0);
     const s = this.sock;
     this.sock = null;
@@ -116,7 +118,21 @@ export class Valkey {
   }
 
   private onData(chunk: Buffer): void {
-    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
+    // Large RESP bulk strings often span hundreds of TCP chunks. Copy each
+    // byte once instead of concatenating the entire prefix on every event.
+    if (this.bulk) {
+      const { bytes, used } = this.bulk;
+      const n = Math.min(chunk.length, bytes.length - used);
+      chunk.copy(bytes, used, 0, n);
+      this.bulk.used += n;
+      if (this.bulk.used < bytes.length) return;
+      this.bulk = null;
+      this.buf = bytes;
+      this.onData(Buffer.alloc(0));
+      if (chunk.length > n && this.sock) this.onData(chunk.subarray(n));
+      return;
+    }
+    if (chunk.length) this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
     let pos = 0;
     while (pos < this.buf.length) {
       let r: { value: any; end: number } | null;
@@ -129,6 +145,17 @@ export class Valkey {
       if (r.value instanceof ValkeyError) p.reject(r.value); else p.resolve(r.value);
     }
     this.buf = pos >= this.buf.length ? Buffer.alloc(0) : this.buf.subarray(pos);
+    if (this.buf[0] === 36 && !this.bulk) {
+      const end = this.buf.indexOf('\r\n');
+      if (end > 0) {
+        const size = Number(this.buf.toString('ascii', 1, end)) + end + 4;
+        if (Number.isSafeInteger(size) && size > this.buf.length && size <= 32 * 1024 * 1024) {
+          const bytes = Buffer.allocUnsafe(size);
+          this.bulk = { bytes, used: this.buf.copy(bytes) };
+          this.buf = Buffer.alloc(0);
+        }
+      }
+    }
   }
 
   private dial(): Promise<net.Socket> {

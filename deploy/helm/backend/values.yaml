@@ -46,6 +46,10 @@ envVars:
   JP_PORT: "8787"
   # Service of the jirapulsevalkey release (same namespace)
   JP_VALKEY_URL: "redis://jirapulsevalkey-cai:6379/0"
+  # Favor predictable memory under mixed full-history and desk loads.
+  JP_BOARD_SYNC_MAX_CONCURRENT: "1"
+  JP_DESK_SYNC_MAX_CONCURRENT: "1"
+  JP_CACHE_READ_MAX: "1"
   JP_SHUTDOWN_GRACE_MS: "20000"
   # OOM hardening (21 Dec): cap the V8 old-space ~75 MB BELOW the container
   # limit. If a memory spike ever gets past the relay's own body-size caps,

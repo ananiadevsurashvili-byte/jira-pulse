@@ -230,7 +230,8 @@ const I18N = {
     'kpi.resolvedIn': 'Resolved in period',
     'kpi.resolvedSub': 'shipped recently',
     'kpi.cycle': 'Avg cycle time',
-    'kpi.cycleSub': 'create → resolve',
+    'kpi.cycleSub': 'work started → completed', 'kpi.lead': 'Avg lead time',
+    'metric.avgLead': 'Avg lead time by group', 'brd.hdrLead': 'Lead time (days)',
     'kpi.wip': 'Work in progress',
     'kpi.wipIn': 'Work in progress · period',
     'kpi.wipSub': '{n} tasks not yet done',
@@ -476,7 +477,7 @@ const I18N = {
     'chart.title.doneByAssignee': 'Done by Assignee', 'chart.sub.doneByAssignee': 'Completed tasks per assignee',
     'chart.title.ageBuckets': 'Age vs Demand', 'chart.sub.ageBuckets': 'How long each open issue has been waiting, grouped by wait time',
     'chart.title.unassigned': 'Assignment Gaps', 'chart.sub.unassigned': 'Who owns the open work — spot the load imbalance',
-    'chart.title.assigneeCycle': 'Cycle Time Leaderboard', 'chart.sub.assigneeCycle': 'Avg create → resolve per assignee · resolved issues only',
+    'chart.title.assigneeCycle': 'Cycle Time Leaderboard', 'chart.sub.assigneeCycle': 'Work started → completed · known start dates only',
     'chart.title.complexityDist': 'Complexity Distribution', 'chart.sub.complexityDist': 'Open issues by Change Request Complexity (S/M/L/XL)',
     'chart.title.complexityDone': 'Complexity Completed', 'chart.sub.complexityDone': 'Completed issues by Change Request Complexity (S/M/L/XL)',
     /* auth · connect · publish · misc dynamic strings */
@@ -882,7 +883,8 @@ const I18N = {
     'kpi.resolvedIn': 'დახურული პერიოდში',
     'kpi.resolvedSub': 'ცოტა ხნის წინ გაიგზავნა',
     'kpi.cycle': 'საშ. ციკლის დრო',
-    'kpi.cycleSub': 'შექმნა → დასრულება',
+    'kpi.cycleSub': 'მუშაობის დაწყება → დასრულება', 'kpi.lead': 'საშ. Lead Time',
+    'metric.avgLead': 'საშ. Lead Time ჯგუფების მიხედვით', 'brd.hdrLead': 'Lead Time (დღე)',
     'kpi.wip': 'მიმდინარე სამუშაო',
     'kpi.wipIn': 'მიმდინარე სამუშაო · პერიოდი',
     'kpi.wipSub': '{n} ამოცანა ჯერ არ არის მზად',
@@ -1128,7 +1130,7 @@ const I18N = {
     'chart.title.doneByAssignee': 'შესრულებული შემსრულებლების მიხედვით', 'chart.sub.doneByAssignee': 'შესრულებული დავალებები შემსრულებლებთან',
     'chart.title.ageBuckets': 'ასაკი vs მოთხოვნილება', 'chart.sub.ageBuckets': 'რამდენ ხანს ელოდება თითოეული ღია დავალება — დაჯგუფებული ლოდინის დროის მიხედვით',
     'chart.title.unassigned': 'დანიშვნის ხარვეზები', 'chart.sub.unassigned': 'ვინ ფლობს ღია სამუშაოს — დატვირთვის დისბალანსის აღმოჩენა',
-    'chart.title.assigneeCycle': 'ციკლის დროის ლიდერბორდი', 'chart.sub.assigneeCycle': 'საშუალოდ შექმნილი - დასრულებული შემსრულებლისგან · დახურული საკითხები',
+    'chart.title.assigneeCycle': 'ციკლის დროის ლიდერბორდი', 'chart.sub.assigneeCycle': 'მუშაობის დაწყებიდან დასრულებამდე · მხოლოდ ცნობილი საწყისი თარიღით',
     'chart.title.complexityDist': 'სირთულის განაწილება', 'chart.sub.complexityDist': 'ღია დავალებები ცვლილების მოთხოვნის სირთულით (S/M/L/XL)',
     'chart.title.complexityDone': 'დასრულებული სირთულით', 'chart.sub.complexityDone': 'დასრულებული დავალებები ცვლილების მოთხოვნის სირთულით (S/M/L/XL)',
     /* auth · connect · publish · misc dynamic strings — Georgian */
@@ -1684,7 +1686,7 @@ async function pubFetchBoardLive(boardId, mode = 'full', { fresh = false } = {})
   const headers = Object.assign({ 'Accept': 'application/json' }, window.JPSession ? JPSession.headers() : {});
   if (state.conn) headers['Authorization'] = 'Basic ' + btoa(state.conn.email + ':' + state.conn.token);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 40000);
+  const timer = setTimeout(() => controller.abort(), 110000);
   try {
     const res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
     let data = null;
@@ -2146,6 +2148,29 @@ async function pubVerifyCode() {
    Every render fetches fresh Jira data through the relay and computes the
    charts on the spot, so viewers always see real-time numbers. */
 const _pubBoardCache = new Map();   /* boardId:mode → { rec, ts } per-session memo */
+// Run two boards at a time. A single master view should not fill the relay queue.
+async function boardBatch(boards, fn) {
+  const out = new Array(boards.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < boards.length) {
+      const i = next++;
+      out[i] = await fn(boards[i]);
+    }
+  };
+  await Promise.all([worker(), worker()]);
+  return out;
+}
+
+function memoBoard(key, rec) {
+  if (rec.truncated) return;
+  _pubBoardCache.delete(key);
+  _pubBoardCache.set(key, { rec, ts: Date.now() });
+  while (_pubBoardCache.size > 6) _pubBoardCache.delete(_pubBoardCache.keys().next().value);
+}
+function partialBoardText() {
+  return LANG === 'ka' ? '⚠ მონაცემები არასრულია. განაახლეთ დაფა.' : '⚠ Partial data. Refresh the board.';
+}
 const PUB_LIVE_TTL = 30 * 1000;
 /* heavy synthetic masters (all-[P] merge, all-non-[P] merge) replay the full
    pool computationally on every hit; longer slots keep the all-boards /
@@ -2192,8 +2217,7 @@ function pubOtherBoards(cfg) {
 /* fetch live issues for a board + compute the full chart set.
    mode: 'full' (changelog, for chart views) | 'light' (metrics-only, fast). */
 async function pubLoadBoardLive(boardId, mode = 'full') {
-  /* master [P] board: merge the live issue pools of every visible [P] board
-     (same per-board project-wide search the admin merge uses) */
+  /* Master views merge only results from the individual board filters. */
   if (isPubMasterId(boardId)) return pubMasterLoad(mode);
   /* united non-[P] master: merge the live pools of every visible non-[P] board */
   if (isPubMasterAllId(boardId)) return pubMasterAllLoad(mode);
@@ -2207,7 +2231,7 @@ async function pubLoadBoardLive(boardId, mode = 'full') {
   }
   logDiag('info', 'Publish view: fetching live board data', { boardId, mode });
   const rec = await pubFetchBoardLive(boardId, mode);
-  _pubBoardCache.set(memoKey, { rec, ts: Date.now() });
+  memoBoard(memoKey, rec);
   return _pubBuildBoardRec(rec, boardId);
 }
 
@@ -2221,7 +2245,7 @@ async function pubMasterLoad(mode = 'full') {
   const pBoards = pubPBoards(cfg);
   if (!pBoards.length) throw new Error('No [P] boards published.');
   logDiag('info', 'Publish view: merging [P] boards for master board', { count: pBoards.length });
-  const results = await Promise.all(pBoards.map(async (b) => {
+  const results = await boardBatch(pBoards, async (b) => {
     try {
       const rec = await pubFetchBoardLive(b.boardId, mode);
       return { name: b.name, issues: Array.isArray(rec.issues) ? rec.issues : [], ok: rec };
@@ -2229,10 +2253,14 @@ async function pubMasterLoad(mode = 'full') {
       logDiag('warn', 'Pub master: [P] board segment failed — skipped', { boardId: b.boardId, message: e?.message });
       return { name: b.name, issues: [], ok: null };
     }
-  }));
+  });
+  if (!results.some(r => r.ok)) throw new Error(partialBoardText());
+  const seen = new Set();
   const merged = [];
   for (const r of results) {
     for (const iss of r.issues) {
+      if (!iss?.key || seen.has(iss.key)) continue;
+      seen.add(iss.key);
       try { iss[MASTER_PUB_TAG] = r.name; } catch (_) { /* frozen object — best-effort */ }
       merged.push(iss);
     }
@@ -2240,9 +2268,10 @@ async function pubMasterLoad(mode = 'full') {
   const rec = {
     ok: true, boardId: PUB_MASTER_ID, source: 'master-p-merged',
     mode, hasChangelog: results.some((r) => r.ok && r.ok.hasChangelog),
+    truncated: results.some(r => !r.ok || r.ok.truncated),
     count: merged.length, fetchedAt: Date.now(), issues: merged,
   };
-  _pubBoardCache.set(memoKey, { rec, ts: Date.now() });
+  memoBoard(memoKey, rec);
   return _pubBuildBoardRec(rec, PUB_MASTER_ID);
 }
 
@@ -2257,7 +2286,7 @@ async function pubMasterAllLoad(mode = 'full') {
   const oBoards = pubOtherBoards(cfg);
   if (!oBoards.length) throw new Error('No non-[P] boards published.');
   logDiag('info', 'Publish view: merging non-[P] boards for united master', { count: oBoards.length });
-  const results = await Promise.all(oBoards.map(async (b) => {
+  const results = await boardBatch(oBoards, async (b) => {
     try {
       const rec = await pubFetchBoardLive(b.boardId, mode);
       return { name: b.name, issues: Array.isArray(rec.issues) ? rec.issues : [], ok: rec };
@@ -2265,7 +2294,8 @@ async function pubMasterAllLoad(mode = 'full') {
       logDiag('warn', 'Pub united master: board segment failed — skipped', { boardId: b.boardId, message: e?.message });
       return { name: b.name, issues: [], ok: null };
     }
-  }));
+  });
+  if (!results.some(r => r.ok)) throw new Error(partialBoardText());
   /* dedupe by issue key (same as the admin side loadMasterAllIssues) — a task
      may appear in more than one board segment; count it once */
   const seen = new Set();
@@ -2281,9 +2311,10 @@ async function pubMasterAllLoad(mode = 'full') {
   const rec = {
     ok: true, boardId: PUB_MASTER_ALL_ID, source: 'master-all-merged',
     mode, hasChangelog: results.some((r) => r.ok && r.ok.hasChangelog),
+    truncated: results.some(r => !r.ok || r.ok.truncated),
     count: merged.length, fetchedAt: Date.now(), issues: merged,
   };
-  _pubBoardCache.set(memoKey, { rec, ts: Date.now() });
+  memoBoard(memoKey, rec);
   return _pubBuildBoardRec(rec, PUB_MASTER_ALL_ID);
 }
 
@@ -2297,6 +2328,7 @@ function _pubBuildBoardRec(rec, boardId) {
   const bw = boardWindowOf();
   const viewable = snapScopeIsBoard() ? filterIssuesByWindow(rawIssues, bw?.from, bw?.to) : rawIssues;
   const m = computeMetrics(viewable);
+  m.partial = !!rec.truncated;
   rememberDoneStatuses(viewable);                     /* learn custom done-status names */
   detectComplexityField(viewable);                    /* learn the complexity custom field id */
   const defs = pubState.chartDefs;                    /* snapshot-configured chart defs */
@@ -2317,6 +2349,7 @@ function _pubBuildBoardRec(rec, boardId) {
     hasChangelog: !!rec.hasChangelog,
     fetchedAt: rec.fetchedAt || Date.now(),
     source: rec.source || '',
+    truncated: !!rec.truncated,
     charts,
   };
 }
@@ -2554,9 +2587,9 @@ function ddMatchesKpi(iss, kind) {
   const resolved = issueCompletedAt(f, iss.changelog);
   const lastTouch = f.updated ? Date.parse(f.updated) : NaN;
   const activeTo = resolved || (isFinite(lastTouch) ? lastTouch : created);
-  const winFrom = ANCHOR - SPAN * DAY;
+  const winFrom = m.windowStart ?? ANCHOR - SPAN * DAY;
   const doneCat = statusIsDone(f);
-  const done = doneCat || isCompletedStatus(f, false);
+  const done = (doneCat || isCompletedStatus(f, false)) && (resolved == null || resolved <= ANCHOR);
   if (kind === 'created') return created != null && isFinite(created) && created <= ANCHOR && created >= winFrom;
   const inWindow = created != null && isFinite(created) && created <= ANCHOR && activeTo >= winFrom;
   if (!inWindow) return false;
@@ -3807,6 +3840,22 @@ function pubBoardKpiHtml() {
   ].join('');
 }
 
+function showDurations(grid, m) {
+  if (!grid) return;
+  const format = value => value == null ? '—' : fmtDuration(value);
+  const line = document.createElement('div');
+  line.style.cssText = 'grid-column:1/-1;display:flex;gap:1.5rem;flex-wrap:wrap;font-size:0.875rem';
+  line.className = 'flow-summary';
+  for (const [key,value,n] of [['kpi.lead',m.leadAvg,m.leads?.length],['kpi.cycle',m.cycleAvg,m.cycles?.length]]) {
+    const label = document.createElement('span');
+    label.textContent = t(key) + ' · ' + format(value) + ' (' + (n || 0) + ')';
+    label.title = key === 'kpi.cycle' ? t('kpi.cycleSub') : (LANG === 'ka' ? 'შექმნა → დასრულება' : 'Created → completed');
+    line.append(label);
+  }
+  grid.querySelector('.flow-summary')?.remove();
+  grid.append(line);
+}
+
 /* fill the public board KPI boxes from live metrics (mirror of renderDashboard) */
 function fillPubBoardKpis(m) {
   const bwOn = boardWindowOf();
@@ -3834,6 +3883,7 @@ function fillPubBoardKpis(m) {
   $('#pkpiCompletionSub').innerHTML = bwOn ? periodSub : t('kpi.completionSubWin');
   animateValue($('#pkpiWip'), m.wipIn);
   $('#pkpiWipSub').textContent = tReplace('kpi.wipSub', { n: m.wipIn });
+  showDurations($('#pubBoardKpis'), m);
 }
 
 /* ── pub-side board date filter (public view's own state) ──────────
@@ -4319,7 +4369,7 @@ async function renderPubContent() {
 
     /* fetch every board's live stats in parallel (4 at a time; light mode =
        fast, no changelog) and update the cards in place as each result lands */
-    const PUB_CONCURRENCY = 4;
+    const PUB_CONCURRENCY = 2;
     let pubCursor = 0;
     const pubWorker = async () => {
       while (pubCursor < boards.length) {
@@ -4328,6 +4378,7 @@ async function renderPubContent() {
           const rec = await pubLoadBoardLive(b.boardId, 'full');   /* changelog on — mirrors the inside dashboard numbers */
           const m = rec.metrics;
           const box = document.getElementById('pubbstats_' + b.boardId);
+          if (box && rec.truncated) { box.textContent = partialBoardText(); continue; }
           if (box) box.innerHTML = boardStatsChipHtml({
             ts: Date.now(),
             total: m.total, done: m.done, wip: m.wip,
@@ -4371,6 +4422,7 @@ async function renderPubContent() {
       : tReplace('pub.nIssues', { n: rawCount });
     $('#pubChangelogBadge').textContent = rec.hasChangelog ? t('badge.changelog') : t('badge.noChangelog');
     $('#pubChangelogBadge').className = 'data-badge ' + (rec.hasChangelog ? 'ok' : 'missing');
+    if (rec.truncated) $('#pubChangelogBadge').textContent = partialBoardText();
 
     /* KPI stat boxes — same six cards as the admin dashboard, from live metrics */
     const kpiWrap = $('#pubBoardKpis');
@@ -4889,8 +4941,14 @@ async function fetchPaginated(request, cap = 5000, pageSize = 50) {
       : Array.isArray(page.issues) ? page.issues
       : Array.isArray(page.boards) ? page.boards
       : [];
+    if (base.path.includes('/issue?') && (!Array.isArray(page.issues) ||
+        (!vals.length && (page.isLast === false || page.total > startAt)))) throw new Error(partialBoardText());
     out.push(...vals);
     const total = typeof page.total === 'number' ? page.total : null;
+    if (base.path.includes('/issue?') && (out.length > cap || (out.length === cap &&
+        page.isLast !== true && (!Number.isFinite(total) || total > cap)))) {
+      out.length = cap; out.truncated = true; return out;
+    }
     if (!vals.length || page.isLast === true) break;
     if (total !== null && startAt + vals.length >= total) break;
     if (out.length >= cap) break;
@@ -5240,7 +5298,7 @@ function boardTypeClass(t) {
    Numbers are fetched with a changelog-bearing FULL search, cached in
    localStorage for 10 minutes, and enriched 4 boards at a time in the
    background so the page never blocks or hammers the relay. */
-const LS_BSTATS = 'jp_bstats_v2';   /* v2: records now computed from changelog-bearing (full) pools */
+const LS_BSTATS = 'jp_bstats_v3'; // Board filter scope and active-work cycle time.
 const BSTATS_TTL = 10 * 60 * 1000;
 const _bstatsMem = new Map();     // boardId → fresh record this session
 const _bstatsInflight = new Set();// boardIds currently being fetched
@@ -5283,7 +5341,8 @@ async function fetchBoardStats(board) {
      direct-Jira path when the relay is unreachable or returns no data. */
   try {
     const rec = await pubFetchBoardLive(board.id, 'full');
-    if (rec && Array.isArray(rec.issues) && rec.issues.length) {
+    if (rec?.truncated) return null;
+    if (rec && Array.isArray(rec.issues)) {
       const m = computeMetrics(rec.issues);
       rememberDoneStatuses(rec.issues);
       return {
@@ -5295,15 +5354,14 @@ async function fetchBoardStats(board) {
       };
     }
   } catch (e) {
+    if ([429,502,503,504].includes(e?.status) || e?.name === 'AbortError') return null;
     logDiag('warn', 'Board stats relay fast path failed — falling back to direct Jira', { boardId: board.id, status: e?.status, message: e?.message });
   }
 
   /* SLOW PATH (fallback): resolve the board's projects/filter directly and page
      the issues through the user's own Jira connection. */
   const ctx = await resolveBoardContext(board);
-  const jql = ctx.projectKeys.length
-    ? `project in (${ctx.projectKeys.map((k) => `"${k}"`).join(', ')}) ORDER BY created DESC`
-    : (ctx.filterJql || null);
+  const jql = ctx.filterJql || (ctx.filterId ? 'filter = ' + ctx.filterId : null);
   let issues = null;
   if (jql) {
     try { issues = await searchIssuesByJql(jql, true); } catch (e) {   /* changelog on — same data quality as the dashboard load */
@@ -5318,6 +5376,7 @@ async function fetchBoardStats(board) {
       return null;
     }
   }
+  if (issues.truncated) return null;
   const m = computeMetrics(issues);
   return {
     ts: Date.now(),
@@ -5331,7 +5390,7 @@ async function fetchBoardStats(board) {
 /* background loop: fetch stats for boards that have none/fresh — 4 boards in
    parallel, updating cards in place as each result lands. Concurrency is capped
    so the relay/Jira are not hammered and rate limits stay far away. */
-const BSTATS_CONCURRENCY = 4;
+const BSTATS_CONCURRENCY = 2;
 
 async function enrichBoardStats() {
   if (_bstatsRunning || !state.conn) return;
@@ -5785,6 +5844,7 @@ async function searchIssuesByJql(jql, withChangelog = false) {
   for (let pass = 0; pass < 10; pass++) {
     const out = [];
     let nextPageToken = null;
+    const tokens = new Set();
     let ok = true;
     while (out.length < MAX_TOTAL) {
       const qp = new URLSearchParams();
@@ -5805,9 +5865,15 @@ async function searchIssuesByJql(jql, withChangelog = false) {
         }
         throw e;                    /* any other error: let the caller decide (try next strategy) */
       }
-      if (Array.isArray(page.issues)) out.push(...page.issues);
+      if (!Array.isArray(page?.issues) || (page.isLast === false && !page.nextPageToken)) throw new Error(partialBoardText());
+      out.push(...page.issues);
+      if (out.length > MAX_TOTAL || (out.length === MAX_TOTAL && page.nextPageToken && page.isLast !== true)) {
+        out.length = MAX_TOTAL; out.truncated = true; return out;
+      }
       if (page.isLast === true || !page.nextPageToken) break;
+      if (tokens.has(page.nextPageToken) || tokens.size >= MAX_TOTAL) throw new Error(partialBoardText());
       nextPageToken = page.nextPageToken;
+      tokens.add(nextPageToken);
     }
     if (ok) return out;             /* completed without a 413 */
     pageSize = Math.max(1, Math.floor(pageSize / 2));
@@ -5853,20 +5919,16 @@ async function loadMasterPIssues() {
   if (!pBoards.length) throw new Error('No [P] boards found to merge.');
   await discoverComplexityFieldId();
 
-  const results = await Promise.all(pBoards.map(async (b) => {
+  const results = await boardBatch(pBoards, async (b) => {
     try {
-      const ctx = await resolveBoardContext(b);
-      const keys = ctx.projectKeys.length ? ctx.projectKeys : [];
-      if (!keys.length) throw new Error('no projects resolvable');
-      const issues = await searchIssuesByJql(
-        `project in (${keys.map((k) => `"${k}"`).join(', ')}) ORDER BY created DESC`, true);
+      const issues = await loadBoardIssues(b);
       logDiag('info', 'Master [P] board segment loaded', { boardId: b.id, name: b.name, issues: issues.length });
       return { board: b, issues, err: null };
     } catch (e) {
       logDiag('warn', 'Master [P] board segment failed — skipped', { boardId: b.id, name: b.name, status: e?.status, message: e?.message });
       return { board: b, issues: [], err: e };
     }
-  }));
+  });
 
   const ok = results.filter((r) => !r.err);
   const failed = results.filter((r) => r.err);
@@ -5875,13 +5937,17 @@ async function loadMasterPIssues() {
     e.status = failed[0]?.err?.status || 500;
     throw e;
   }
+  const seen = new Set();
   const merged = [];
   for (const r of ok) {
     for (const iss of r.issues) {
+      if (!iss?.key || seen.has(iss.key)) continue;
+      seen.add(iss.key);
       try { iss[MASTER_P_TAG] = r.board.name; } catch (_) { /* frozen object — attribution is best-effort */ }
       merged.push(iss);
     }
   }
+  merged.truncated = failed.length > 0 || ok.some(r => r.issues.truncated);
   state.hasChangelog = ok.some((r) => hasChangelogData(r.issues));
   state.boardLoadMeta = {
     source: `Master [P] — ${ok.length} board${ok.length === 1 ? '' : 's'} merged`,
@@ -5903,7 +5969,7 @@ async function loadMasterAllIssues() {
   if (!others.length) throw new Error('No boards found to merge.');
   await discoverComplexityFieldId();
 
-  const results = await Promise.all(others.map(async (b) => {
+  const results = await boardBatch(others, async (b) => {
     try {
       const issues = await loadBoardIssues(b);
       logDiag('info', 'United master board segment loaded', { boardId: b.id, name: b.name, issues: issues.length });
@@ -5912,7 +5978,7 @@ async function loadMasterAllIssues() {
       logDiag('warn', 'United master board segment failed — skipped', { boardId: b.id, name: b.name, status: e?.status, message: e?.message });
       return { board: b, issues: [], err: e };
     }
-  }));
+  });
 
   const ok = results.filter((r) => !r.err);
   const failed = results.filter((r) => r.err);
@@ -5934,6 +6000,7 @@ async function loadMasterAllIssues() {
       merged.push(iss);
     }
   }
+  merged.truncated = failed.length > 0 || ok.some(r => r.issues.truncated);
   state.hasChangelog = ok.some((r) => hasChangelogData(r.issues));
   state.boardLoadMeta = {
     source: `United — ${ok.length} board${ok.length === 1 ? '' : 's'} merged`,
@@ -5953,34 +6020,9 @@ async function loadBoardIssues(board) {
   /* resolve the complexity custom field id BEFORE fetching so the first search
      already requests it (Jira silently drops unknown field ids, so guessing is futile) */
   await discoverComplexityFieldId();
-
-  /* The board endpoints (/rest/agile|software/.../issue) reliably return `created`
-     but usually OMIT `resolutiondate` and never honour `expand=changelog`, which breaks
-     the resolved/throughput/cycle/status-time charts. The Jira search API always returns
-     both, so we try every changelog-capable SEARCH strategy FIRST, then fall back to the
-     board endpoints (best-effort, status-time charts may warn), then to JQL-by-filter /
-     project searches without changelog as a last resort. */
+  // A saved filter can be much narrower than its project. An empty
+  // result is authoritative. Only board-scoped fallbacks are allowed.
   const attempts = [
-    /* PRIMARY: full project-wide search. Kanban/Scrum board filters often restrict the
-       view to UNRESOLVED work (e.g. `resolution = Unresolved`), so querying the board's own
-       JQL returns only WIP — leaving Resolved/Throughput/Avg-cycle at 0. Searching across the
-       board's PROJECTS returns the complete issue set (including resolved + changelog), which
-       is the only way the resolved/throughput/cycle and status-time charts get real data. */
-    ...(ctx.projectKeys.length ? [{
-      name: 'search-projects-changelog',
-      run: () => searchIssuesByJql(`project in (${ctx.projectKeys.map((k) => `"${k}"`).join(', ')}) ORDER BY created DESC`, true),
-      /* Always accept the project-wide search — it's the only source that reliably returns
-         `resolutiondate` (resolved / throughput / cycle charts) regardless of whether the
-         project also exposes changelog. hasChangelog is derived from the actual payload so
-         status-time charts only warn when the project genuinely has no changelog. */
-      onSuccess: (issues) => {
-        state.hasChangelog = hasChangelogData(issues);
-        state.boardLoadMeta = {
-          source: 'Board projects + changelog',
-          note: state.hasChangelog ? 'Full issue set (includes resolved + changelog).' : 'Full issue set (resolved available, no changelog history).',
-        };
-      },
-    }] : []),
     ...(ctx.filterJql ? [{
       name: 'search-filter-jql-changelog',
       run: () => searchIssuesByJql(ctx.filterJql, true),
@@ -5991,8 +6033,6 @@ async function loadBoardIssues(board) {
           note: state.hasChangelog ? 'Used the board filter JQL. Full fields (resolutiondate + changelog) loaded.' : 'Board filter JQL returned issues but no changelog history.',
         };
       },
-      verify: (issues) => hasResolutionOrChangelog(issues),
-      onVerifyFail: { source: 'Board filter JQL (no data)', note: 'Search returned issues but no resolved/changelog data. Trying board projects.' },
     }] : []),
     {
       name: 'agile-changelog',
@@ -6020,11 +6060,6 @@ async function loadBoardIssues(board) {
       name: 'search-filter-jql-basic',
       run: () => searchIssuesByJql(ctx.filterJql, false),
       onSuccess: () => { state.hasChangelog = false; state.boardLoadMeta = { source: 'Board filter JQL', note: 'Used Jira issue search based on the board filter.' }; },
-    }] : []),
-    ...(ctx.projectKeys.length ? [{
-      name: 'search-projects-basic',
-      run: () => searchIssuesByJql(`project in (${ctx.projectKeys.map((k) => `"${k}"`).join(', ')}) ORDER BY created DESC`, false),
-      onSuccess: () => { state.hasChangelog = false; state.boardLoadMeta = { source: 'Board projects fallback', note: 'This fallback may include project issues beyond the exact board filter.' }; },
     }] : []),
   ];
 
@@ -6094,7 +6129,12 @@ function issueInBoardWindow(f, from, to, changelog) {
 
 function filterIssuesByWindow(issues, from, to) {
   if (!from || !to || !(from < to)) return issues;
-  return issues.filter((iss) => issueInBoardWindow(iss.fields || {}, from, to, iss.changelog));
+  const selected = [];
+  for (const issue of issues) {
+    const snapshot = issueAtDate(issue, to);
+    if (issueInBoardWindow(snapshot.fields || {}, from, to, snapshot.changelog)) selected.push(snapshot);
+  }
+  return selected;
 }
 
 /* ── "All time" window ─────────────────────────────────────────────
@@ -6299,6 +6339,7 @@ function exportBoardExcel(board, issues, m, charts = null) {
      window-scoped values only: rolling 30 days by default, the exact board
      period when a filter is on — the export agrees with every counter card */
   const sumRows = [
+    ...(m.partial ? [{ [t('brd.hdrMetric')]: '⚠', [t('brd.hdrValue')]: partialBoardText() }] : []),
     { [t('brd.hdrMetric')]: t('brd.rowTotal'), [t('brd.hdrValue')]: m.totalIn },
     { [t('brd.hdrMetric')]: t('brd.rowCreated'), [t('brd.hdrValue')]: m.created30 },
     { [t('brd.hdrMetric')]: t('brd.rowResolved'), [t('brd.hdrValue')]: m.resolved30 },
@@ -6306,6 +6347,7 @@ function exportBoardExcel(board, issues, m, charts = null) {
     { [t('brd.hdrMetric')]: t('brd.rowWip'), [t('brd.hdrValue')]: m.wipIn },
     { [t('brd.hdrMetric')]: t('brd.rowBlocked'), [t('brd.hdrValue')]: m.blockedIn },
     { [t('brd.hdrMetric')]: t('brd.rowCycle'), [t('brd.hdrValue')]: m.cycleAvg != null ? +(m.cycleAvg / DAY).toFixed(2) : '' },
+    { [t('brd.hdrMetric')]: t('brd.hdrLead'), [t('brd.hdrValue')]: m.leadAvg == null ? '' : +(m.leadAvg / DAY).toFixed(2) },
     /* how many tasks were registered, done, and in every other status across
        the period — the headline "overall" numbers for the export */
     { [t('brd.hdrMetric')]: '', [t('brd.hdrValue')]: '' },
@@ -6371,6 +6413,7 @@ function exportBoardExcel(board, issues, m, charts = null) {
     const created = f.created ? Date.parse(f.created) : null;
     const completed = issueCompletedAt(f, iss.changelog);
     const blocked = isBlockedStatus(f);
+    const cycle = cycleDuration(iss, completed);
     const base = jiraIssueBase();
     return {
       [t('brd.hdrIssue')]: iss.key,
@@ -6383,13 +6426,14 @@ function exportBoardExcel(board, issues, m, charts = null) {
       [t('brd.hdrReporter')]: f.reporter?.displayName || '',
       [t('brd.hdrCreated')]: isoDate(created),
       [t('brd.hdrCompleted')]: isoDate(completed),
-      [t('brd.hdrCycle')]: created && completed && !blocked ? +((completed - created) / DAY).toFixed(2) : '',
+      [t('brd.hdrCycle')]: cycle == null ? '' : +(cycle / DAY).toFixed(2),
+      [t('brd.hdrLead')]: created && completed >= created && !blocked ? +((completed - created) / DAY).toFixed(2) : '',
       [t('brd.hdrAge')]: completed ? '' : created ? Math.max(0, Math.floor((Date.now() - created) / DAY)) : '',
       [t('brd.hdrLabels')]: (f.labels || []).join(', '),
       [t('brd.hdrLink')]: base ? `${base}/browse/${iss.key}` : '',
     };
   });
-  addSheet(issueRows, t('brd.sheetIssues'), wch(14, 50, 12, 18, 14, 10, 20, 20, 12, 12, 10, 10, 24, 46));
+  addSheet(issueRows, t('brd.sheetIssues'), wch(14, 50, 12, 18, 14, 10, 20, 20, 12, 12, 10, 10, 10, 24, 46));
 
   /* ── Sheet 6: Statuses — the live per-status distribution ── */
   const stRows = [...(m.statusDist || []).entries()].map(([status, n]) => ({
@@ -6495,6 +6539,7 @@ async function selectBoard(board) {
       state.issues = issues;
     }
     const m = computeMetrics(state.issues);
+    m.partial = !!issues.truncated;
     state.lastBoard = board;
     state.lastMetrics = m;
 
@@ -6549,7 +6594,7 @@ function computeMetrics(issues) {
     ? Math.max(1, Math.ceil((bw.to - bw.from) / DAY))
     : 30;
   const m = {
-    spanDays: SPAN,
+    spanDays: SPAN, windowStart: bw?.from ?? ANCHOR - SPAN * DAY, leads: [],
     total: issues.length,
     created30: 0, resolved30: 0, done: 0, wip: 0,
     /* counter-card mirrors scoped to the counting window [ANCHOR - SPAN, ANCHOR] —
@@ -6582,25 +6627,25 @@ function computeMetrics(issues) {
        them into the Done KPI / Completion rate / throughput */
     const doneCat = statusIsDone(f) && !isBlockedStatus(f);
 
-    if (created && ANCHOR - created >= 0 && ANCHOR - created < SPAN * DAY) {
+    if (created && created >= m.windowStart && created <= ANCHOR) {
       m.created30++;
       m.dailyCreated[Math.max(0, Math.min(SPAN - 1, SPAN - 1 - Math.floor((ANCHOR - created) / DAY)))]++;
     }
     if (created && ANCHOR - created >= SPAN * DAY && ANCHOR - created < 2 * SPAN * DAY) m.createdPrev30++;
-    if (resolved) {
-      if (ANCHOR - resolved >= 0 && ANCHOR - resolved < SPAN * DAY) {
+    if (resolved && resolved <= ANCHOR) {
+      if (resolved >= m.windowStart) {
         m.resolved30++;
         m.dailyResolved[Math.max(0, Math.min(SPAN - 1, SPAN - 1 - Math.floor((ANCHOR - resolved) / DAY)))]++;
       }
       if (ANCHOR - resolved >= SPAN * DAY && ANCHOR - resolved < 2 * SPAN * DAY) m.resolvedPrev30++;
-      /* cycle time = real flow time only. Blocked/Canceled/On-Hold issues are
-         excluded — their months of parked time are not delivery speed and were
-         inflating the Avg cycle time KPI (canceled issues often carry a
-         resolutiondate, which made them look "resolved"). */
-      if (created && !isBlockedStatus(f)) {
-        m.cycles.push(resolved - created);
-        if (ANCHOR - resolved >= 0 && ANCHOR - resolved < SPAN * DAY) m.cycleRecent.push(resolved - created);
-        else if (ANCHOR - resolved >= SPAN * DAY && ANCHOR - resolved < 2 * SPAN * DAY) m.cyclePrev.push(resolved - created);
+      if (created && created <= resolved && !isBlockedStatus(f)) {
+        const cycle = cycleDuration(iss, resolved);
+        if (!bw || resolved >= bw.from) {
+          m.leads.push(resolved - created);
+          if (cycle != null) m.cycles.push(cycle);
+        }
+        if (cycle != null && resolved >= m.windowStart) m.cycleRecent.push(cycle);
+        else if (cycle != null && ANCHOR - resolved < 2 * SPAN * DAY) m.cyclePrev.push(cycle);
       }
     }
     /* done = Jira's statusCategory=done OR an org-flow "green" completed status
@@ -6609,7 +6654,8 @@ function computeMetrics(issues) {
        Blocked/Canceled work is NEVER done — statusIsDone() and issueCompletedAt()
        already refuse it even when the workflow maps the canceled lane to
        statusCategory=done / resolutiondate. It is neither done nor active. */
-    if (doneCat || isCompletedStatus(f, false)) m.done++;
+    const finished = (doneCat || isCompletedStatus(f, false)) && (resolved == null || resolved <= ANCHOR);
+    if (finished) m.done++;
     else if (!isBlockedStatus(f)) m.wip++;
     /* scoped-to-card-window mirrors: an issue is "in" the counting window
        [from, ANCHOR] when its activity interval [created, completed ||
@@ -6618,10 +6664,10 @@ function computeMetrics(issues) {
     {
       const lastTouch = f.updated ? Date.parse(f.updated) : NaN;
       const activeTo = resolved || (isFinite(lastTouch) ? lastTouch : created);
-      const winFrom = ANCHOR - SPAN * DAY;
+      const winFrom = m.windowStart;
       if (created != null && isFinite(created) && created <= ANCHOR && activeTo >= winFrom) {
         m.totalIn++;
-        if (doneCat || isCompletedStatus(f, false)) m.doneIn++;
+        if (finished) m.doneIn++;
         else if (isBlockedStatus(f)) m.blockedIn++;
         else m.wipIn++;
       }
@@ -6682,6 +6728,7 @@ function computeMetrics(issues) {
     }
   }
 
+  m.leadAvg = m.leads.length ? m.leads.reduce((a,b) => a + b, 0) / m.leads.length : null;
   m.cycleAvg = m.cycles.length ? m.cycles.reduce((a, b) => a + b, 0) / m.cycles.length : null;
   m.cycleRecentAvg = m.cycleRecent.length ? m.cycleRecent.reduce((a, b) => a + b, 0) / m.cycleRecent.length : null;
   m.cyclePrevAvg = m.cyclePrev.length ? m.cyclePrev.reduce((a, b) => a + b, 0) / m.cyclePrev.length : null;
@@ -7753,6 +7800,7 @@ const METRIC_DEFS = {
   count:         { label: 'Issue count by group',          kind: 'category' },
   blockedCount:  { label: 'Blocked / canceled by status',  kind: 'category', blockedOnly: true },
   avgCycle:      { label: 'Avg cycle time by group',       kind: 'category', duration: true, resolvedOnly: true },
+  avgLead:       { label: 'Avg lead time by group', kind: 'category', duration: true, resolvedOnly: true },
   openAge:       { label: 'Current age of open issues',    kind: 'category', duration: true, openOnly: true },
   avgStatusTime: { label: 'Avg time in status by group',   kind: 'statusTime', duration: true },
 };
@@ -7786,7 +7834,7 @@ const RANGE_CUSTOM = -1;
 /* i18n keys for the chart-constant labels above (resolved at render time via t()) */
 const METRIC_I18N = {
   flow: 'metric.flow', created: 'metric.created', resolved: 'metric.resolved', netflow: 'metric.netflow',
-  count: 'metric.count', blockedCount: 'metric.blockedCount', avgCycle: 'metric.avgCycle',
+  count: 'metric.count', blockedCount: 'metric.blockedCount', avgCycle: 'metric.avgCycle', avgLead: 'metric.avgLead',
   openAge: 'metric.openAge', avgStatusTime: 'metric.avgStatusTime',
 };
 const GROUP_I18N = {
@@ -7871,7 +7919,7 @@ const BUILTIN_DEFS = [
   { id: 'ageBuckets', title: 'Age vs Demand', subtitle: 'How long the open backlog has been waiting', type: 'hbar', metric: 'count', groupBy: 'ageBucket', bucket: 'week', range: 0, filter: 'open', topN: 0, split: 'none', color: 'amber', wide: false, centerTotal: false },
   /* 'unassigned' (Assignment Gaps) removed — it left a solo chart in the last
      grid row; the remaining 14 standard charts pair up evenly */
-  { id: 'assigneeCycle', title: 'Cycle Time Leaderboard', subtitle: 'Avg create → resolve per assignee · resolved issues only', type: 'hbar', metric: 'avgCycle', groupBy: 'assignee', bucket: 'week', range: 182, filter: 'done', topN: 10, split: 'none', color: 'cyan', wide: false, centerTotal: false },
+  { id: 'assigneeCycle', title: 'Cycle Time Leaderboard', subtitle: 'Work started → completed · known start dates only', type: 'hbar', metric: 'avgCycle', groupBy: 'assignee', bucket: 'week', range: 182, filter: 'done', topN: 10, split: 'none', color: 'cyan', wide: false, centerTotal: false },
   /* Complexity Distribution pair — the [P] boards carry a "Change Request Complexity"
      select field (Small (S) / Medium (M) / Large (L) / eXtra Large (XL)). Two variants
      keep the dashboard grid paired: open work and completed work. */
@@ -7915,6 +7963,7 @@ function effectiveCharts() {
 function statusIsDone(f) {
   /* a blocked/canceled status is never "done", even when the canceled lane is
      configured in Jira with statusCategory=done */
+  if (isWaitingStatus(f)) return false;
   return (f.status?.statusCategory?.key === 'done'
     || String(f.status?.statusCategory?.name || '').toLowerCase() === 'done')
     && !isBlockedStatus(f);
@@ -7928,7 +7977,8 @@ function statusIsDone(f) {
 
 /* statuses that count as a delivered / completed outcome (throughput, resolved) */
 const COMPLETED_STATUSES = ['Done Approved', 'Released', 'Babysitting', 'Done', 'Closed', 'Resolved'];
-const COMPLETED_RE = /^(done approved|released|babysitting|done|closed|resolved|ready for release|ready for development|onboarding completed|hired)$/i;
+const COMPLETED_RE = /^(done approved|released|babysitting|done|closed|resolved|onboarding completed|hired)$/i;
+function isWaitingStatus(f) { return /^ready for (development|release)$/i.test(String(f?.status?.name || '').trim()); }
 
 /* terminal statuses that are NOT a completed delivery — excluded from delivery metrics
    and flagged separately as "stuck/removed" work (Blocked / Canceled / Rejected…). */
@@ -7952,7 +8002,7 @@ function isCompletedStatus(f, allowCategory) {
   const name = String(f?.status?.name || '');
   /* blocked / canceled / rejected lanes are never a completed delivery — even
      when the workflow config maps them to statusCategory=done */
-  if (isBlockedStatus(f)) return false;
+  if (isWaitingStatus(f) || isBlockedStatus(f)) return false;
   if (COMPLETED_STATUSES.includes(name)) return true;
   if (COMPLETED_RE.test(name)) return true;
   if (allowCategory && DONE_STATUS_NAMES.has(name.toLowerCase()) && !isBlockedStatus(f)) return true;
@@ -7979,32 +8029,60 @@ function isBlockedStatus(f) {
   return BLOCKED_RE.test(name);
 }
 
-/* derive the moment an issue was COMPLETED. Prefer `resolutiondate`, but for issues
-   that stay in a done status without one (e.g. "Released"/"Babysitting"), walk the
-   changelog for the first transition into a completed status. Returns a ms timestamp or null. */
-function issueCompletedAt(f, changelog) {
-  /* blocked / canceled issues are NEVER a completed delivery — even when the
-     Jira workflow marks the canceled status with statusCategory=done or the
-     issue carries a resolutiondate (orgs often configure canceled lanes that
-     way; counting them as done inflated Done / Completion / throughput) */
-  if (isBlockedStatus(f)) return null;
-  if (f?.resolutiondate) return Date.parse(f.resolutiondate);
-  const histories = (changelog || {}).histories || [];
-  const evts = [];
-  for (const h of histories) {
-    for (const it of h.items || []) {
-      if (String(it.field).toLowerCase() === 'status' && it.toString) {
-        evts.push({ ts: Date.parse(h.created), to: it.toString });
-      }
+// Status changes are ordered once per issue history. A later reopen
+// invalidates the old completion until work reaches a done status again.
+const flowHistory = new WeakMap();
+function transitions(log) {
+  if (!log) return [];
+  if (flowHistory.has(log)) return flowHistory.get(log);
+  const events = [];
+  for (const h of log.histories || []) {
+    const ts = Date.parse(h.created);
+    if (!Number.isFinite(ts)) continue;
+    for (const it of h.items || []) if (String(it.field).toLowerCase() === 'status') {
+      events.push({ ts, from: it.fromString, to: typeof it.toString === 'string' ? it.toString : '' });
     }
   }
-  evts.sort((a, b) => a.ts - b.ts);
-  for (const ev of evts) {
-    /* allowCategory=true: also recognise transitions into custom-named done statuses
-       (statusCategory=done) learned from the loaded issue set */
-    if (isCompletedStatus({ status: { name: ev.to } }, true)) return ev.ts;
+  events.sort((a,b) => a.ts - b.ts);
+  flowHistory.set(log, events);
+  return events;
+}
+function issueCompletedAt(f, changelog) {
+  if (isBlockedStatus(f) || isWaitingStatus(f)) return null;
+  const resolution = Date.parse(f?.resolutiondate);
+  if (Number.isFinite(resolution)) return resolution;
+  if (!statusIsDone(f) && !isCompletedStatus(f,true)) return null;
+  let done = null;
+  for (const event of transitions(changelog)) {
+    if (isCompletedStatus({ status: { name: event.to } },true)) done ??= event.ts;
+    else done = null;
   }
-  return null;
+  return done;
+}
+
+function cycleDuration(iss, done) {
+  const log = iss.changelog;
+  const created = Date.parse(iss.fields?.created);
+  if (!done || !Number.isFinite(created) || !log || log.startAt > 0 ||
+      log.total > (log.loadedCount ?? log.histories?.length ?? 0)) return null;
+  const active = /^(in progress|work in progress|in development|development|developing|coding|implementation|testing|in testing|qa|in qa|uat|in review|code review)$/i;
+  const events = transitions(log);
+  const start = active.test(events[0]?.from || '') ? created
+    : events.find(e => active.test(e.to))?.ts;
+  return start >= created && start <= done ? done - start : null;
+}
+
+// Render historical windows from a copy. Never modify the live board memo.
+function issueAtDate(iss, end) {
+  const f = iss.fields || {};
+  const laterResolution = Date.parse(f.resolutiondate) > end;
+  const next = transitions(iss.changelog).find(e => e.ts > end);
+  if (!next && !laterResolution) return iss;
+  const past = (iss.changelog?.histories || []).filter(h => Date.parse(h.created) <= end);
+  const status = {name: next?.from || 'Unknown'};
+  if (isCompletedStatus({status},true)) status.statusCategory = {key:'done', name:'Done'};
+  return { ...iss, fields: { ...f, status, resolutiondate: laterResolution ? null : f.resolutiondate },
+    changelog: { ...iss.changelog, loadedCount: iss.changelog?.loadedCount ?? iss.changelog?.histories?.length, histories: past } };
 }
 
 /* helper: is this status one of the 'excluded' terminal set (used to keep status-time &
@@ -8073,7 +8151,7 @@ function filterPool(def, issues) {
       return !statusIsDone(f) && !isExcludedStatus(f);
     });
   }
-  if (def.filter === 'done') return issues.filter((i) => statusIsDone(i.fields || {}));
+  if (def.filter === 'done') return issues.filter(i => statusIsDone(i.fields || {}) || isCompletedStatus(i.fields || {}, false));
   return issues;
 }
 
@@ -8282,10 +8360,10 @@ function buildCategoryData(def, issues, ctx) {
     else if (def.metric === 'blockedCount') {
       if (!isBlockedStatus(f)) continue;
       val = 1;
-    } else if (def.metric === 'avgCycle') {
+    } else if (def.metric === 'avgCycle' || def.metric === 'avgLead') {
       const doneAt = issueCompletedAt(f, iss.changelog);
       if (!doneAt || !f.created) continue;
-      val = doneAt - Date.parse(f.created);
+      val = def.metric === 'avgLead' ? doneAt - Date.parse(f.created) : cycleDuration(iss, doneAt);
     } else if (def.metric === 'openAge') {
       if (!f.created) continue;
       val = Math.max(0, NOW - Date.parse(f.created));
@@ -9297,7 +9375,7 @@ function updateSubtitleHint(md, kind) {
     if (md.openOnly) {
       hint = 'Shows age of currently open issues. Groups by assignee, status, etc.';
     } else if (md.resolvedOnly) {
-      hint = 'Shows cycle time for resolved issues only.';
+    hint = def.metric === 'avgLead' ? t('brd.hdrLead') : t('kpi.cycleSub');
     } else {
       hint = 'Counts issues in each group. Use filter for open/done/all.';
     }
@@ -9614,6 +9692,7 @@ function renderDashboard(board, m) {
   ddWireKpis();
   ddHide();   /* a fresh render starts with no drill card on screen */
   /* KPIs (animated) */
+  showDurations($('#kpiCardTotal')?.parentElement, m);
   const bwOn = boardWindowOf();
   /* when a board period filter is on, the cards' labels say the period is the
      counting window (not "30 days") */
@@ -9660,7 +9739,10 @@ function renderDashboard(board, m) {
 
   /* changelog availability notice */
   const changelogNotice = $('#changelogNotice');
-  if (!state.hasChangelog) {
+  if (m.partial) {
+    changelogNotice.textContent = partialBoardText();
+    show(changelogNotice);
+  } else if (!state.hasChangelog) {
     const extraNote = state.boardLoadMeta?.note ? ` ${state.boardLoadMeta.note}` : '';
     changelogNotice.textContent = t('dash.changelogNotice') + extraNote;
     show(changelogNotice);

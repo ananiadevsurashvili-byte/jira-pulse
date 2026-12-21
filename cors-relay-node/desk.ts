@@ -17,7 +17,7 @@ import {
   UPSTREAM_PAGE_BYTES,
   anonIssueAllowed,
   commentIsPublic,
-  json,
+  json, sha256Hex, cacheRead, rowBudget, busySync,
   readJsonCapped,
   singleFlightRead,
   makeSyncGate,
@@ -49,22 +49,8 @@ export async function deskProjects(): Promise<Set<string>> {
 export function resetDeskProjectsCache(): void {
   _deskExtra = { set: new Set(), freshUntil: 0 };
 }
-/* ── single-flight map (thundering-herd guard) ──────────────────────────
-   While one Jira desk sync for a given project+window is RUNNING, every
-   other org viewer asking for the SAME window joins it (the first caller
-   settles this promise when its payload is ready) instead of starting
-   their own parallel full download. Without this, 30 simultaneous
-   "All time" clicks meant up to 30 parallel ~6-page Jira searches — the
-   exact recipe for rate-limit storms + a relay memory stampede. The map
-   cleans itself: the winner deletes its entry; the settle callbacks also
-   delete on everything else; and an expiry timeout even removes an entry
-   whose sync crashed without settling (worst legit sync = 4 pages ×
-   2 attempts × 45s, so 600s is an unambiguous zombie). */
-const DESK_FLIGHT_MAX_MS = 600_000;
+// Shared callers wait for data, never a consumed Response or a second live retry.
 export const deskInFlight = new Map<string, Promise<any>>();
-function deskFlightExpiry(key: string): ReturnType<typeof setTimeout> {
-  return setTimeout(() => { deskInFlight.delete(key); }, DESK_FLIGHT_MAX_MS);
-}
 /* stale-serve window + background-refresh cost control.
    - DESK_STALE_MAX_MS: a cache entry up to 4h old may be served instantly
      while a background refresh re-syncs (the 11 Dec "All time aborts at
@@ -85,7 +71,7 @@ const deskBgBusy = new Set<string>();
    syncs AND background refreshes; same-key joiners ride the single-flight
    map above and are not charged a slot of their own. */
 export const { gate: deskSyncGate, run: deskSyncRun } = makeSyncGate(
-  'desk', 2, 45_000, 'JP_DESK_SYNC_MAX_CONCURRENT', 'JP_DESK_SYNC_WAIT_MS');
+  'desk', 2, 20_000, 'JP_DESK_SYNC_MAX_CONCURRENT', 'JP_DESK_SYNC_WAIT_MS');
 
 /* ADF (Atlassian Document Format) body → plain text, one line per block.
    media/mediaInline/mediaSingle nodes emit the SAME " 📷 " marker the
@@ -144,7 +130,7 @@ function adfMediaNodes(doc: any): { id: string; alt: string }[] {
    accumulate), falling back to the ongoing one; resolution picks the last
    completed cycle (actual settlement), falling back to ongoing. Only the
    numbers the client needs are kept — wire-size friendly at ~4k issues. */
-function bulkSlaAspect(cf: any, isResp: boolean) {
+function bulkSlaAspect(cf: any, isResp: boolean, preferActive = false) {
   if (!cf || typeof cf !== 'object') return null;
   const completed: any[] = Array.isArray(cf.completedCycles) ? cf.completedCycles : [];
   const ongoing: any = cf.ongoingCycle || null;
@@ -156,7 +142,8 @@ function bulkSlaAspect(cf: any, isResp: boolean) {
     }
     if (!pick && ongoing) pick = { c: ongoing, s: 0, done: false };
   } else {
-    if (completed.length) pick = { c: completed[completed.length - 1], s: 0, done: true };
+    if (preferActive && ongoing) pick = { c: ongoing, s: 0, done: false };
+    else if (completed.length) pick = { c: completed[completed.length - 1], s: 0, done: true };
     else if (ongoing) pick = { c: ongoing, s: 0, done: false };
   }
   if (!pick) return null;
@@ -209,54 +196,6 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
       return json({ error: 'project not published' }, 403);
     }
   }
-  /* each project+window gets its own short-TTL cache slot: the cache key
-     MUST include the project — without it a LOG sync overwrote the single
-     slot and every other project's viewer read the wrong project's issues
-     (boards rendered with an empty description/comments/reporter overlay).
-     Phase 3.1 (18 Nov review): the shared cache holds ONLY anonymous
-     (stored-cred) payloads and only anonymous reads may consult it; keys
-     carry the explicit "anon" tier and the v4 namespace bump so stale v3
-     entries are never read. */
-  const deskKey = DESK_CACHE_KEY + ':anon:' + project +
-    ((fromQ || toQ) ? ':' + fromQ + '..' + toQ : '');
-
-  /* short-lived response cache: another viewer (or a revisit within the
-     TTL) gets the last synced payload immediately instead of paying the
-     ~40-page Jira sync again — anonymous reads only */
-  if (!hadViewerAuth && !forceFresh) {
-    try {
-      /* single-flight read: concurrent hits of the SAME key share one
-         store round-trip + one JSON.parse (see shared.ts) */
-      const cached = await singleFlightRead('deskread:' + deskKey, () => blob.getJSON(deskKey)) as any;
-      if (cached && cached.data && cached.ts) {
-        const age = Date.now() - cached.ts;
-        if (age < DESK_CACHE_TTL) {
-          return json({ ...cached.data, cached: true, cacheAge: age });
-        }
-        /* stale-serve (11 Dec "All time aborts at 40s" fix): during
-           working hours the All-time live sync can outlast a browser's
-           patience. If a previous result merely EXPIRED (didn't vanish),
-           serve it instantly and warm the cache in the background instead
-           of blocking the switch. Entries older than DESK_STALE_MAX_MS
-           are too stale to show — those get a real live sync. */
-        if (age < DESK_STALE_MAX_MS) {
-          if (!deskBgBusy.has(deskKey)) {
-            deskBgBusy.add(deskKey);
-            const bgBusyTimer = setTimeout(() => { deskBgBusy.delete(deskKey); }, DESK_BG_MAX_MS);
-            const bgUrl = new URL(u.toString());
-            bgUrl.searchParams.set('fresh', '1');
-            void (async () => {
-              try { await handleDeskCmd(bgUrl, request); }
-              catch { /* best-effort — the next viewer re-warms */ }
-              finally { clearTimeout(bgBusyTimer); deskBgBusy.delete(deskKey); }
-            })();
-          }
-          return json({ ...cached.data, cached: true, stale: true, cacheAge: age });
-        }
-      }
-    } catch { /* cache miss — fall through to the live sync */ }
-  }
-
   /* credentials: identical rules to handleBoardCmd */
   let authHeader = request.headers.get('authorization') || '';
   let domain = '';
@@ -281,424 +220,423 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
     return json({ error: 'no usable Jira domain' }, 401);
   }
   const base = domain.replace(/\/+$/, '');
+  const period = { from: fromQ || null, to: toQ || null };
+  // Match the day-level JQL below. Echo each caller's original period metadata.
+  const fields = ['directionField', 'titleField', 'slaRespField', 'slaResField']
+    .map(key => (u.searchParams.get(key) || '').trim());
+  const variant = fields.some(Boolean) ? ':' + (await sha256Hex(JSON.stringify(fields))).slice(0, 24) : '';
+  const deskKey = DESK_CACHE_KEY + ':anon:' + base.slice(8).toLowerCase() + ':' + project +
+    ((fromQ || toQ) ? ':' + fromQ.slice(0,10) + '..' + toQ.slice(0,10) : '') + variant;
 
-  const jh: Record<string, string> = {
-    'Authorization': authHeader,
-    'Accept': 'application/json',
-    'User-Agent': 'JiraPulse-Relay/1.0',
-  };
-  /* one warm retry for TRANSIENT upstream failures (429 / 5xx / network
-     drops). Bounded: a single extra attempt per request after a short
-     pause. Until this, ONE bad page in a multi-page sync surfaced to
-     viewers as a hard "relay 502" even though Jira was fine a second
-     later. True client errors (400/403/404/410) and 413 (shrink-and-
-     retry, handled in searchJql) are deliberately NOT retried here. */
-  let upstreamNote = '';
-  const get = async (path: string): Promise<Response> => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt === 1) await new Promise((r) => setTimeout(r, 700));
-      let resp: Response;
-      try {
-        resp = await fetch(base + path, {
-          method: 'GET', headers: jh, redirect: 'follow',
-          signal: AbortSignal.timeout(45_000),   /* Phase 4.1: no upstream hang */
-        });
-      } catch (e) {
-        upstreamNote = 'fetch failed (' + (e?.name || 'error') + ')';
-        if (attempt === 0) continue;   /* one warm retry */
-        throw e;
+  /* short-lived response cache: another viewer (or a revisit within the
+     TTL) gets the last synced payload immediately instead of paying the
+     ~40-page Jira sync again — anonymous reads only */
+  if (!hadViewerAuth && !forceFresh) {
+    try {
+      /* single-flight read: concurrent hits of the SAME key share one
+         store round-trip + one JSON.parse (see shared.ts) */
+      const cached = await singleFlightRead('deskread:' + deskKey, () => cacheRead(() => blob.getJSON(deskKey))) as any;
+      if (cached && cached.data && cached.ts) {
+        const age = Date.now() - cached.ts;
+        if (age < DESK_CACHE_TTL) {
+          return json({ ...cached.data, period, cached: true, cacheAge: age });
+        }
+        /* stale-serve (11 Dec "All time aborts at 40s" fix): during
+           working hours the All-time live sync can outlast a browser's
+           patience. If a previous result merely EXPIRED (didn't vanish),
+           serve it instantly and warm the cache in the background instead
+           of blocking the switch. Entries older than DESK_STALE_MAX_MS
+           are too stale to show — those get a real live sync. */
+        if (age < DESK_STALE_MAX_MS) {
+          if (!deskBgBusy.has(deskKey)) {
+            deskBgBusy.add(deskKey);
+            const bgBusyTimer = setTimeout(() => { deskBgBusy.delete(deskKey); }, DESK_BG_MAX_MS);
+            const bgUrl = new URL(u.toString());
+            bgUrl.searchParams.set('fresh', '1');
+            void (async () => {
+              try { await handleDeskCmd(bgUrl, request); }
+              catch { /* best-effort — the next viewer re-warms */ }
+              finally { clearTimeout(bgBusyTimer); deskBgBusy.delete(deskKey); }
+            })();
+          }
+          return json({ ...cached.data, period, cached: true, stale: true, cacheAge: age });
+        }
       }
-      if (attempt === 0 &&
-          (resp.status === 429 || resp.status === 500 ||
-           resp.status === 502 || resp.status === 503 || resp.status === 504)) {
-        upstreamNote = 'transient HTTP ' + resp.status;
-        continue;                       /* one warm retry */
-      }
-      return resp;
-    }
-    throw new Error('unreachable upstream retry loop');
-  };
-
-  /* ── single-flight coalescing ──────────────────────────────────────────
-     If a sync for THIS desk key is already running, join it instead of
-     stampeding Jira with another full download. Viewer-cred requests are
-     exempt on purpose: they read that one viewer's personal Jira scope,
-     which must never feed (or be fed by) the shared tier. */
-  let flight: { promise: Promise<any>; settle: (v: any) => void; fail: (e: unknown) => void } | null = null;
-  if (!hadViewerAuth) {
-    const already = deskInFlight.get(deskKey);
-    if (already) {
-      try {
-        const shared = await already;
-        /* same fresh payload the winner just built — everyone served */
-        return json({ ...shared.data, cached: true, cacheAge: Date.now() - shared.ts });
-      } catch { /* the shared sync failed — try our own below */ }
-    }
-    let settle!: (v: any) => void;
-    let fail!: (e: unknown) => void;
-    const promise = new Promise<any>((res, rej) => { settle = res; fail = rej; });
-    promise.catch(() => { /* no unhandled rejection when nobody waits */ });
-    const onSettled = () => { if (deskInFlight.get(deskKey) === promise) deskInFlight.delete(deskKey); clearTimeout(flightExpiry); };
-    const flightExpiry = deskFlightExpiry(deskKey);
-    promise.then(onSettled, onSettled);
-    flight = { promise, settle, fail };
-    deskInFlight.set(deskKey, promise);
+    } catch (e) { if (e instanceof SyncGateTimeout) return busySync(); }
   }
 
-  /* ── custom field discovery: "Logistics direction" + "Title" ──
-     (ids differ per instance; overridable via query params) */
-  let directionFieldId = (u.searchParams.get('directionField') || '').trim();
-  let titleFieldId = (u.searchParams.get('titleField') || '').trim();
-  let slaRespFieldId = (u.searchParams.get('slaRespField') || '').trim();
-  let slaResFieldId = (u.searchParams.get('slaResField') || '').trim();
-  let directionFieldName = '';
-  let titleFieldName = '';
-  let titleCandidates: { id: string; name: string }[] = [];
-  try {
-    const fResp = await get('/rest/api/3/field');
-    if (fResp.ok) {
-      const got = await readJsonCapped(fResp, UPSTREAM_PAGE_BYTES);
-      const catalog: any[] = got && !got.capped && Array.isArray(got.data) ? got.data : [];
-      if (!slaRespFieldId) {
-        const fr = catalog.find((f) => f && f.custom && /^time to first response$/i.test(f.name || ''));
-        if (fr?.id) slaRespFieldId = String(fr.id);
-      }
-      if (!slaResFieldId) {
-        const rs = catalog.find((f) => f && f.custom && /^time to resolution$/i.test(f.name || ''));
-        if (rs?.id) slaResFieldId = String(rs.id);
-      }
-      if (!directionFieldId) {
-        const dir = catalog.find((f) => f && f.custom && /^logistics direction$/i.test(f.name || ''))
-          || catalog.find((f) => f && f.custom && /logistics/i.test(f.name || ''));
-        if (dir?.id) { directionFieldId = String(dir.id); directionFieldName = String(dir.name || ''); }
-      }
-      if (!titleFieldId) {
-        /* strict auto-match only (exact names); anything else that merely
-           CONTAINS "title" is reported as a candidate list instead, so a
-           wrong look-alike field (e.g. "Problem Title Reminder Red") can
-           never hijack the column */
-        const ttl = catalog.find((f) => f && f.custom && /^title$/i.test(f.name || ''))
-          || catalog.find((f) => f && f.custom && /^request title$/i.test(f.name || ''));
-        if (ttl?.id) { titleFieldId = String(ttl.id); titleFieldName = String(ttl.name || ''); }
-        titleCandidates = catalog
-          .filter((f) => f && f.custom && /title/i.test(f.name || ''))
-          .slice(0, 12)
-          .map((f) => ({ id: String(f.id), name: String(f.name) }));
-      }
-    }
-  } catch { /* best-effort — columns just come back empty without it */ }
-
-  const SEARCH_FIELDS = [DESK_FIELDS_BASE, directionFieldId, titleFieldId, slaRespFieldId, slaResFieldId]
-    .filter(Boolean).join(',')
-    /* issuetype drives the sensitive-case drop inside slimDeskIssue —
-       the field is requested explicitly so every Jira page carries it */
-    + ',issuetype'
-    + (hadViewerAuth ? '' : ',security');
-
-  /* ── per-page slimming (memory rest: the "All time" OOM fix) ────────────
-     The pagination loop converts EVERY page into the final desk rows the
-     moment it arrives, so the raw Jira material (description ADF, raw
-     comment objects, avatar/self links) is released page by page instead
-     of accumulating across the whole sync. A full-project sync then peaks
-     at a fraction of its old memory footprint while the wire format stays
-     byte-identical. Returns null to DROP an issue — the exact same
-     filters that used to run only after the full download:
-       - issues that survive the JQL NOT IN re-filter with the desk-
-         internal label (multi-value edge semantics)
-       - security-restricted issues (anonymous reads only) */
-  const DESK_COMMENTS_MAX = 10;   /* public comments kept per issue (see below) */
-  function slimDeskIssue(iss: any): any | null {
-    if (!iss || typeof iss !== 'object') return null;
-    /* server-side re-filter: JQL NOT IN on multi-value fields can still
-       match issues that carry the excluded label among others */
-    if (((iss.fields?.labels || []) as string[])
-      .some((l: unknown) => String(l).toLowerCase() === DESK_EXCLUDE_LABEL.toLowerCase())) return null;
-    /* sensitive-case issue types (e.g. the claims desk type 11633) drop
-       BEFORE any caching — these records keep no Internal label and no
-       security level, so neither of the rules above catches them.
-       Drop only when the field identified it: a payload without an
-       issuetype id is left for the issue-level gate to decide. */
-    const itIdDeny = String(iss?.fields?.issuetype?.id || '');
-    if (itIdDeny && SENSITIVE_ISSUETYPE_IDS.includes(itIdDeny)) return null;
-    /* anonymous viewers must not see security-restricted issues (same rule
-       as handleBoardCmd; logged-in viewers keep their own Jira scope) */
-    if (!hadViewerAuth && iss?.fields?.security != null) return null;
-    const f = iss.fields || {};
-    /* slim comments: keep only the LAST 10 public ones per issue, flattened
-       to plain text — keeps the payload small (description ADF is already
-       dropped by the API when "comment" is requested as a list of bodies).
-       Internal notes (Jira "internal" flag / JSM jsdPublic=false) are dropped
-       server-side: this payload goes to the public page, so those must never
-       leave the relay. 10 instead of 3: the task-list comments column reads
-       ONLY this payload, so an earlier comment that carries inline images
-       (e.g. a 6th comment holding screenshots) must still be shipped. */
-    const comments = f?.comment?.comments;
-    if (Array.isArray(comments) && comments.length) {
-      /* idx = the comment's position in Jira's FULL comment list —
-         deskAttach reports comment attachments against the full list, so
-         the client needs this anchor to place images inside the right
-         comment even though only the last N are transmitted. */
-      const visible = (comments as any[])
-        .map((c: any, i: number) => ({ c, i }))
-        /* H2 (30 Nov review): the single shared policy — Jira visibility
-           restrictions (group/role) count as restricted too, not just the
-           JSM internal flag. Public-only comments may leave the relay. */
-        .filter(({ c }) => commentIsPublic(c));
-      f.comment = visible.slice(-DESK_COMMENTS_MAX).map(({ c, i }) => ({
-        idx: i,
-        author: String(c?.author?.displayName || ''),
-        created: String(c?.created || ''),
-        body: adfToText(c?.body),
-        /* media nodes pasted INTO this comment (UUID + alt filename) —
-           the client maps them against ?cmd=deskAttach results to slot
-           inline images under THIS comment (same as the detail path) */
-        media: adfMediaNodes(c?.body),
-      }));
-      if (!f.comment.length) delete f.comment;
-    } else {
-      delete f.comment;
-    }
-    /* ── slim the wire format (big download win) ──
-       The viewer only reads: key, summary, status.name, created, updated,
-       assignee.displayName, reporter.displayName, labels, the direction
-       custom field, description (plain text) and comment. Everything else
-       per issue (expand, self, id, avatar URLs inside users, the direction
-       object's self/id links, per-comment created string, ADF document)
-       was dead weight — ADF alone is hundreds of bytes per issue when the
-       client's own renderer already handles plain text fine. */
-    const directionVal = directionFieldId ? f[directionFieldId] : undefined;
-    const dirTxt = directionVal && typeof directionVal === 'object'
-      ? [directionVal.value, directionVal.child?.value].filter(Boolean).join(' / ')
-      : (directionVal == null ? '' : String(directionVal));
-    const row: any = {
-      key: String(iss.key || ''),
-      fields: {
-        summary: String(f.summary || ''),
-        status: { name: String(f.status?.name || '') },
-        resolution: f.resolution ? { name: String(f.resolution.name || '') } : null,
-        resolutiondate: f.resolutiondate ? String(f.resolutiondate) : null,
-        created: String(f.created || ''),
-        updated: String(f.updated || ''),
-        assignee: f.assignee ? { displayName: String(f.assignee.displayName || '') } : null,
-        reporter: f.reporter ? { displayName: String(f.reporter.displayName || '') } : null,
-        labels: Array.isArray(f.labels) ? f.labels.map(String) : [],
-        comment: Array.isArray(f.comment) ? f.comment : [],
-        /* just file counts + tiny mime info — enough for a 📎 badge on the
-           table row; binaries are never fetched here */
-        attachment: Array.isArray(f.attachment)
-          ? f.attachment.map((a: any) => ({
-              filename: String(a?.filename || ''),
-              mimeType: String(a?.mimeType || ''),
-            }))
-          : [],
-        /* Jira's OWN SLA clocks (same data the agent view shows) — one
-           compact settled-cycle per aspect so every chart/KPI/list chip can
-           aggregate from Jira's verdict instead of a client approximation.
-           Completed cycles often report elapsedTime "0m" (NEW_SLA_FORMAT),
-           but start/stop hold the real settlement window — the client
-           recomputes from those when needed. */
-        sla: bulkSlaAspect(f[slaRespFieldId], true) || undefined,
-        slaRes: bulkSlaAspect(f[slaResFieldId], false) || undefined,
-      },
+  const load = () => deskSyncRun(async () => {
+    const deadline = AbortSignal.timeout(100_000);
+    const jh: Record<string, string> = {
+      'Authorization': authHeader,
+      'Accept': 'application/json',
+      'User-Agent': 'JiraPulse-Relay/1.0',
     };
-    if (directionFieldId) {
-      row.fields[directionFieldId] = dirTxt;   /* plain text — lgNormCustom passes strings through */
-    }
-    if (f.description != null) {
-      row.fields.description = adfToText(f.description);  /* plain text; client renders both */
-    }
-    /* ordered description media (media UUID + alt filename) — the client
-       paints one placeholder slot per 📷 marker in the description text
-       and slots the matching ?cmd=deskAttach attachment into each */
-    row.fields.descMedia = adfMediaNodes(f.description);
-    return row;
-  }
-
-  /* paged search — same shape as handleBoardCmd.searchJql (no changelog here).
-     MAX_TOTAL 8000 with two full re-fetch passes: effectively syncs ALL LOG
-     tasks (currently ~4k, headroom to grow). jqlTotal + truncated report
-     how many issues Jira actually matched, so truncation is visible.
-     (Phase R: raised from 4000 because the real count had reached the cap
-     and the user needs the TRUE total in All-time mode.) */
-  const MAX_TOTAL = 8000;
-  let jqlTotal = 0;
-  let jqlTruncated = false;
-  /* human-readable (secret-free) reason for the last failure — surfaced in
-     the 502 body so a "could not load" incident says WHY (e.g. "HTTP 429
-     after transient HTTP 429") instead of a bare wall of 502s */
-  let jqlLastErr = '';
-  async function searchJql(jql: string): Promise<any[] | null> {
-    const out: any[] = [];
-    /* optimistic 250: Jira accepts up to ~1000 rows per page, but EVERY row
-       carries its full comment thread + description ADF + attachment meta —
-       a 1000-row claims page is a 100 MB+ wire payload and parsing it whole
-       OOM-killed both pods (21 Dec alerts) before per-page slimming runs.
-       250 caps the burst ~4x; a sync of LOG's ~4k issues is ~16 pages. */
-    let pageSize = 250;
-    for (let pass = 0; pass < 5; pass++) {
-      /* pass 1: read the first page just to learn `total` (and honor 413) */
-      out.length = 0;   /* a shrink-retry pass must restart clean */
-      jqlLastErr = '';
-      const qp0 = new URLSearchParams();
-      qp0.set('jql', jql);
-      qp0.set('fields', SEARCH_FIELDS);
-      qp0.set('maxResults', String(pageSize));
-      let firstPage: any;
-      try {
-        const resp = await get(`/rest/api/3/search/jql?${qp0.toString()}`);
-        if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
-        if (resp.status === 410 || resp.status === 400) { jqlLastErr = 'HTTP ' + resp.status; return null; }
-        if (!resp.ok) { jqlLastErr = 'HTTP ' + resp.status + (upstreamNote ? ' after ' + upstreamNote : ''); return null; }
-        /* stream the body under an 8 MB ceiling: an oversize page parses
-           NOTHING and is handled exactly like a Jira 413 — shrink & retry.
-           This bounds the parse spike no matter how chatty the rows are. */
-        const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
-        if (got?.capped && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
-        if (!got || got.capped) { jqlLastErr = 'bad JSON payload'; return null; }
-        firstPage = got.data;
-      } catch (e) {
-        jqlLastErr = 'timeout/network (' + (e?.name || 'error') + ')' + (upstreamNote ? ' after ' + upstreamNote : '');
-        return null;
-      }
-      if (typeof firstPage.total === 'number') jqlTotal = firstPage.total;
-      /* per-page slimming: raw material dies HERE — out[] only ever holds
-         the final desk rows (see slimDeskIssue above) */
-      for (const raw of (Array.isArray(firstPage.issues) ? firstPage.issues : [])) {
-        const row = slimDeskIssue(raw);
-        if (row) out.push(row);
-      }
-      let nextPageToken: string | null = firstPage.nextPageToken || null;
-      while (nextPageToken && out.length < MAX_TOTAL) {
-        const qp = new URLSearchParams();
-        qp.set('jql', jql);
-        qp.set('fields', SEARCH_FIELDS);
-        qp.set('maxResults', String(pageSize));
-        qp.set('nextPageToken', nextPageToken);
+    /* one warm retry for TRANSIENT upstream failures (429 / 5xx / network
+       drops). Bounded: a single extra attempt per request after a short
+       pause. Until this, ONE bad page in a multi-page sync surfaced to
+       viewers as a hard "relay 502" even though Jira was fine a second
+       later. True client errors (400/403/404/410) and 413 (shrink-and-
+       retry, handled in searchJql) are deliberately NOT retried here. */
+    let upstreamNote = '';
+    const get = async (path: string): Promise<Response> => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt === 1) await new Promise((r) => setTimeout(r, 700));
         let resp: Response;
-        try { resp = await get(`/rest/api/3/search/jql?${qp.toString()}`); } catch (e) {
+        try {
+          resp = await fetch(base + path, {
+            method: 'GET', headers: jh, redirect: 'follow',
+            signal: AbortSignal.any([deadline, AbortSignal.timeout(45_000)]),   /* Phase 4.1: no upstream hang */
+          });
+        } catch (e) {
+          upstreamNote = 'fetch failed (' + (e?.name || 'error') + ')';
+          if (attempt === 0) continue;   /* one warm retry */
+          throw e;
+        }
+        if (attempt === 0 &&
+            (resp.status === 429 || resp.status === 500 ||
+             resp.status === 502 || resp.status === 503 || resp.status === 504)) {
+          await resp.body?.cancel().catch(() => {});
+          upstreamNote = 'transient HTTP ' + resp.status;
+          continue;                       /* one warm retry */
+        }
+        return resp;
+      }
+      throw new Error('unreachable upstream retry loop');
+    };
+
+    /* ── custom field discovery: "Logistics direction" + "Title" ──
+       (ids differ per instance; overridable via query params) */
+    let directionFieldId = (u.searchParams.get('directionField') || '').trim();
+    let titleFieldId = (u.searchParams.get('titleField') || '').trim();
+    let slaRespFieldId = (u.searchParams.get('slaRespField') || '').trim();
+    const claims = project === '12097' || project === 'FNS';
+    let slaResFieldId = (u.searchParams.get('slaResField') || '').trim();
+    if (claims) {
+      slaRespFieldId ||= 'customfield_10042';
+      slaResFieldId ||= 'customfield_10476';  // Claims uses Time to done, unlike LOG.
+    }
+    let directionFieldName = '';
+    let titleFieldName = '';
+    let titleCandidates: { id: string; name: string }[] = [];
+    try {
+      const fResp = await get('/rest/api/3/field');
+      if (fResp.ok) {
+        const got = await readJsonCapped(fResp, UPSTREAM_PAGE_BYTES);
+        const catalog: any[] = got && !got.capped && Array.isArray(got.data) ? got.data : [];
+        if (!slaRespFieldId) {
+          const fr = catalog.find((f) => f && f.custom && /^time to first response$/i.test(f.name || ''));
+          if (fr?.id) slaRespFieldId = String(fr.id);
+        }
+        if (!slaResFieldId) {
+          const rs = catalog.find((f) => f && f.custom && /^time to resolution$/i.test(f.name || ''));
+          if (rs?.id) slaResFieldId = String(rs.id);
+        }
+        if (!directionFieldId) {
+          const dir = catalog.find((f) => f && f.custom && /^logistics direction$/i.test(f.name || ''))
+            || catalog.find((f) => f && f.custom && /logistics/i.test(f.name || ''));
+          if (dir?.id) { directionFieldId = String(dir.id); directionFieldName = String(dir.name || ''); }
+        }
+        if (!titleFieldId) {
+          /* strict auto-match only (exact names); anything else that merely
+             CONTAINS "title" is reported as a candidate list instead, so a
+             wrong look-alike field (e.g. "Problem Title Reminder Red") can
+             never hijack the column */
+          const ttl = catalog.find((f) => f && f.custom && /^title$/i.test(f.name || ''))
+            || catalog.find((f) => f && f.custom && /^request title$/i.test(f.name || ''));
+          if (ttl?.id) { titleFieldId = String(ttl.id); titleFieldName = String(ttl.name || ''); }
+          titleCandidates = catalog
+            .filter((f) => f && f.custom && /title/i.test(f.name || ''))
+            .slice(0, 12)
+            .map((f) => ({ id: String(f.id), name: String(f.name) }));
+        }
+      }
+    } catch { /* best-effort — columns just come back empty without it */ }
+
+    const SEARCH_FIELDS = [DESK_FIELDS_BASE, directionFieldId, titleFieldId, slaRespFieldId, slaResFieldId]
+      .filter(Boolean).join(',')
+      /* issuetype drives the sensitive-case drop inside slimDeskIssue —
+         the field is requested explicitly so every Jira page carries it */
+      + ',issuetype'
+      + (hadViewerAuth ? '' : ',security');
+
+    /* ── per-page slimming (memory rest: the "All time" OOM fix) ────────────
+       The pagination loop converts EVERY page into the final desk rows the
+       moment it arrives, so the raw Jira material (description ADF, raw
+       comment objects, avatar/self links) is released page by page instead
+       of accumulating across the whole sync. A full-project sync then peaks
+       at a fraction of its old memory footprint while the wire format stays
+       byte-identical. Returns null to DROP an issue — the exact same
+       filters that used to run only after the full download:
+         - issues that survive the JQL NOT IN re-filter with the desk-
+           internal label (multi-value edge semantics)
+         - security-restricted issues (anonymous reads only) */
+    const DESK_COMMENTS_MAX = 10;   /* public comments kept per issue (see below) */
+    function slimDeskIssue(iss: any): any | null {
+      if (!iss || typeof iss !== 'object') return null;
+      /* server-side re-filter: JQL NOT IN on multi-value fields can still
+         match issues that carry the excluded label among others */
+      if (((iss.fields?.labels || []) as string[])
+        .some((l: unknown) => String(l).toLowerCase() === DESK_EXCLUDE_LABEL.toLowerCase())) return null;
+      /* sensitive-case issue types (e.g. the claims desk type 11633) drop
+         BEFORE any caching — these records keep no Internal label and no
+         security level, so neither of the rules above catches them.
+         Drop only when the field identified it: a payload without an
+         issuetype id is left for the issue-level gate to decide. */
+      const itIdDeny = String(iss?.fields?.issuetype?.id || '');
+      if (itIdDeny && SENSITIVE_ISSUETYPE_IDS.includes(itIdDeny)) return null;
+      /* anonymous viewers must not see security-restricted issues (same rule
+         as handleBoardCmd; logged-in viewers keep their own Jira scope) */
+      if (!hadViewerAuth && iss?.fields?.security != null) return null;
+      const f = iss.fields || {};
+      /* slim comments: keep only the LAST 10 public ones per issue, flattened
+         to plain text — keeps the payload small (description ADF is already
+         dropped by the API when "comment" is requested as a list of bodies).
+         Internal notes (Jira "internal" flag / JSM jsdPublic=false) are dropped
+         server-side: this payload goes to the public page, so those must never
+         leave the relay. 10 instead of 3: the task-list comments column reads
+         ONLY this payload, so an earlier comment that carries inline images
+         (e.g. a 6th comment holding screenshots) must still be shipped. */
+      const comments = f?.comment?.comments;
+      if (Array.isArray(comments) && comments.length) {
+        /* idx = the comment's position in Jira's FULL comment list —
+           deskAttach reports comment attachments against the full list, so
+           the client needs this anchor to place images inside the right
+           comment even though only the last N are transmitted. */
+        const visible = (comments as any[])
+          .map((c: any, i: number) => ({ c, i }))
+          /* H2 (30 Nov review): the single shared policy — Jira visibility
+             restrictions (group/role) count as restricted too, not just the
+             JSM internal flag. Public-only comments may leave the relay. */
+          .filter(({ c }) => commentIsPublic(c));
+        f.comment = visible.slice(-DESK_COMMENTS_MAX).map(({ c, i }) => ({
+          idx: i,
+          author: String(c?.author?.displayName || ''),
+          created: String(c?.created || ''),
+          body: adfToText(c?.body),
+          /* media nodes pasted INTO this comment (UUID + alt filename) —
+             the client maps them against ?cmd=deskAttach results to slot
+             inline images under THIS comment (same as the detail path) */
+          media: adfMediaNodes(c?.body),
+        }));
+        if (!f.comment.length) delete f.comment;
+      } else {
+        delete f.comment;
+      }
+      /* ── slim the wire format (big download win) ──
+         The viewer only reads: key, summary, status.name, created, updated,
+         assignee.displayName, reporter.displayName, labels, the direction
+         custom field, description (plain text) and comment. Everything else
+         per issue (expand, self, id, avatar URLs inside users, the direction
+         object's self/id links, per-comment created string, ADF document)
+         was dead weight — ADF alone is hundreds of bytes per issue when the
+         client's own renderer already handles plain text fine. */
+      const directionVal = directionFieldId ? f[directionFieldId] : undefined;
+      const dirTxt = directionVal && typeof directionVal === 'object'
+        ? [directionVal.value, directionVal.child?.value].filter(Boolean).join(' / ')
+        : (directionVal == null ? '' : String(directionVal));
+      const row: any = {
+        key: String(iss.key || ''),
+        fields: {
+          summary: String(f.summary || ''),
+          status: { name: String(f.status?.name || '') },
+          resolution: f.resolution ? { name: String(f.resolution.name || '') } : null,
+          resolutiondate: f.resolutiondate ? String(f.resolutiondate) : null,
+          created: String(f.created || ''),
+          updated: String(f.updated || ''),
+          assignee: f.assignee ? { displayName: String(f.assignee.displayName || '') } : null,
+          reporter: f.reporter ? { displayName: String(f.reporter.displayName || '') } : null,
+          labels: Array.isArray(f.labels) ? f.labels.map(String) : [],
+          comment: Array.isArray(f.comment) ? f.comment : [],
+          /* just file counts + tiny mime info — enough for a 📎 badge on the
+             table row; binaries are never fetched here */
+          attachment: Array.isArray(f.attachment)
+            ? f.attachment.map((a: any) => ({
+                filename: String(a?.filename || ''),
+                mimeType: String(a?.mimeType || ''),
+              }))
+            : [],
+          /* Jira's OWN SLA clocks (same data the agent view shows) — one
+             compact settled-cycle per aspect so every chart/KPI/list chip can
+             aggregate from Jira's verdict instead of a client approximation.
+             Completed cycles often report elapsedTime "0m" (NEW_SLA_FORMAT),
+             but start/stop hold the real settlement window — the client
+             recomputes from those when needed. */
+          sla: bulkSlaAspect(f[slaRespFieldId], true) || undefined,
+          slaRes: bulkSlaAspect(f[slaResFieldId], false, project === 'FNS' || project === '12097') || undefined,
+        },
+      };
+      if (directionFieldId) {
+        row.fields[directionFieldId] = dirTxt;   /* plain text — lgNormCustom passes strings through */
+      }
+      if (f.description != null) {
+        row.fields.description = adfToText(f.description);  /* plain text; client renders both */
+      }
+      /* ordered description media (media UUID + alt filename) — the client
+         paints one placeholder slot per 📷 marker in the description text
+         and slots the matching ?cmd=deskAttach attachment into each */
+      row.fields.descMedia = adfMediaNodes(f.description);
+      return row;
+    }
+
+    /* paged search — same shape as handleBoardCmd.searchJql (no changelog here).
+       MAX_TOTAL 8000 with two full re-fetch passes: effectively syncs ALL LOG
+       tasks (currently ~4k, headroom to grow). jqlTotal + truncated report
+       how many issues Jira actually matched, so truncation is visible.
+       (Phase R: raised from 4000 because the real count had reached the cap
+       and the user needs the TRUE total in All-time mode.) */
+    const MAX_TOTAL = 8000;
+    let jqlTotal = 0;
+    let jqlTruncated = false;
+    /* human-readable (secret-free) reason for the last failure — surfaced in
+       the 502 body so a "could not load" incident says WHY (e.g. "HTTP 429
+       after transient HTTP 429") instead of a bare wall of 502s */
+    let jqlLastErr = '';
+    async function searchJql(jql: string): Promise<any[] | null> {
+      const out: any[] = [];
+      const fits = rowBudget();
+      const seen = new Set<string>();
+      /* optimistic 250: Jira accepts up to ~1000 rows per page, but EVERY row
+         carries its full comment thread + description ADF + attachment meta —
+         a 1000-row claims page is a 100 MB+ wire payload and parsing it whole
+         OOM-killed both pods (21 Dec alerts) before per-page slimming runs.
+         250 caps the burst ~4x; a sync of LOG's ~4k issues is ~16 pages. */
+      let pageSize = 250;
+      for (let pass = 0; pass < 9; pass++) {
+        /* pass 1: read the first page just to learn `total` (and honor 413) */
+        out.length = 0;   /* a shrink-retry pass must restart clean */
+        jqlLastErr = '';
+        const qp0 = new URLSearchParams();
+        qp0.set('jql', jql);
+        qp0.set('fields', SEARCH_FIELDS);
+        qp0.set('maxResults', String(pageSize));
+        let firstPage: any;
+        try {
+          const resp = await get(`/rest/api/3/search/jql?${qp0.toString()}`);
+          if (!resp.ok) await resp.body?.cancel().catch(() => {});
+          if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
+          if (resp.status === 410 || resp.status === 400) { jqlLastErr = 'HTTP ' + resp.status; return null; }
+          if (!resp.ok) { jqlLastErr = 'HTTP ' + resp.status + (upstreamNote ? ' after ' + upstreamNote : ''); return null; }
+          /* stream the body under an 8 MB ceiling: an oversize page parses
+             NOTHING and is handled exactly like a Jira 413 — shrink & retry.
+             This bounds the parse spike no matter how chatty the rows are. */
+          const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
+          if (got?.capped && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
+          if (!got || got.capped) { jqlLastErr = 'bad JSON payload'; return null; }
+          firstPage = got.data;
+        } catch (e) {
           jqlLastErr = 'timeout/network (' + (e?.name || 'error') + ')' + (upstreamNote ? ' after ' + upstreamNote : '');
           return null;
         }
-        if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
-        if (resp.status === 410 || resp.status === 400) { jqlLastErr = 'HTTP ' + resp.status; return null; }
-        if (!resp.ok) { jqlLastErr = 'HTTP ' + resp.status + (upstreamNote ? ' after ' + upstreamNote : ''); return null; }
-        /* same 8 MB streaming cap as the first page: shrink-and-continue
-           keeps `out` (already-slimmed rows) and refetches this page only */
-        let page: any = null;
-        try {
-          const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
-          if (got?.capped && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
-          if (got) page = got.data;
-        } catch { page = null; }
-        if (!page) { jqlLastErr = 'bad JSON payload'; return null; }
-        if (typeof page.total === 'number') jqlTotal = page.total;
-        /* per-page slimming: raw material dies HERE, same as the first page */
-        for (const raw of (Array.isArray(page.issues) ? page.issues : [])) {
+        if (!Array.isArray(firstPage?.issues) || (firstPage.isLast === false && !firstPage.nextPageToken)) return null;
+        if (typeof firstPage.total === 'number') jqlTotal = firstPage.total;
+        /* per-page slimming: raw material dies HERE — out[] only ever holds
+           the final desk rows (see slimDeskIssue above) */
+        for (const raw of (Array.isArray(firstPage.issues) ? firstPage.issues : [])) {
           const row = slimDeskIssue(raw);
+          if (row && !fits(row)) { jqlTruncated = true; return out; }
           if (row) out.push(row);
         }
-        if (page.isLast === true || !page.nextPageToken) break;
-        nextPageToken = page.nextPageToken;
+        let nextPageToken: string | null = firstPage.nextPageToken || null;
+        firstPage = null;
+        while (nextPageToken && out.length < MAX_TOTAL) {
+          if (seen.has(nextPageToken) || seen.size >= MAX_TOTAL) return null;
+          const qp = new URLSearchParams();
+          qp.set('jql', jql);
+          qp.set('fields', SEARCH_FIELDS);
+          qp.set('maxResults', String(pageSize));
+          qp.set('nextPageToken', nextPageToken);
+          let resp: Response;
+          try { resp = await get(`/rest/api/3/search/jql?${qp.toString()}`); } catch (e) {
+            jqlLastErr = 'timeout/network (' + (e?.name || 'error') + ')' + (upstreamNote ? ' after ' + upstreamNote : '');
+            return null;
+          }
+          if (!resp.ok) await resp.body?.cancel().catch(() => {});
+          if (resp.status === 413 && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
+          if (resp.status === 410 || resp.status === 400) { jqlLastErr = 'HTTP ' + resp.status; return null; }
+          if (!resp.ok) { jqlLastErr = 'HTTP ' + resp.status + (upstreamNote ? ' after ' + upstreamNote : ''); return null; }
+          /* same 8 MB streaming cap as the first page: shrink-and-continue
+             keeps `out` (already-slimmed rows) and refetches this page only */
+          let page: any = null;
+          try {
+            const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
+            if (got?.capped && pageSize > 1) { pageSize = Math.max(1, Math.floor(pageSize / 2)); continue; }
+            if (got) page = got.data;
+          } catch { page = null; }
+          seen.add(nextPageToken);
+          if (!Array.isArray(page?.issues) || (page.isLast === false && !page.nextPageToken)) { jqlLastErr = 'bad JSON payload'; return null; }
+          if (typeof page.total === 'number') jqlTotal = page.total;
+          /* per-page slimming: raw material dies HERE, same as the first page */
+          for (const raw of (Array.isArray(page.issues) ? page.issues : [])) {
+            const row = slimDeskIssue(raw);
+            if (row && !fits(row)) { jqlTruncated = true; return out; }
+            if (row) out.push(row);
+          }
+          if (page.isLast === true || !page.nextPageToken) { nextPageToken = null; break; }
+          nextPageToken = page.nextPageToken;
+        }
+        jqlTruncated = !!nextPageToken || out.length > MAX_TOTAL;
+        return out.slice(0, MAX_TOTAL);
       }
-      jqlTruncated = out.length < (jqlTotal || out.length) || out.length >= MAX_TOTAL;
-      return out.slice(0, MAX_TOTAL);
+      return null;
     }
-    return null;
-  }
 
-  /* period window narrows the JQL itself — Jira only returns (and we only
-     download) the issues inside the requested range.
-     NOTE: this Jira instance's `created` comparisons only match with plain
-     date strings ("2026-09-10") — a full ISO stamp with ".000+0400" silently
-     matches NOTHING even though the query returns 200. So we normalize the
-     incoming ISO stamps to date-only bounds: from = inclusive day, to =
-     exclusive next-day (`created < "yyyy-mm-dd"` covers the whole end day). */
-  const periodParts: string[] = [];
-  if (fromQ) periodParts.push(`created >= "${fromQ.slice(0, 10)}"`);
-  if (toQ) {
-    /* bump the end date by one day so the entire "to" day is included */
-    const dEnd = new Date(toQ.slice(0, 10) + 'T00:00:00Z');
-    dEnd.setUTCDate(dEnd.getUTCDate() + 1);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const nextDay = `${dEnd.getUTCFullYear()}-${pad(dEnd.getUTCMonth() + 1)}-${pad(dEnd.getUTCDate())}`;
-    periodParts.push(`created < "${nextDay}"`);
-  }
-  const periodJql = periodParts.length ? ' AND ' + periodParts.join(' AND ') : '';
+    /* period window narrows the JQL itself — Jira only returns (and we only
+       download) the issues inside the requested range.
+       NOTE: this Jira instance's `created` comparisons only match with plain
+       date strings ("2026-09-10") — a full ISO stamp with ".000+0400" silently
+       matches NOTHING even though the query returns 200. So we normalize the
+       incoming ISO stamps to date-only bounds: from = inclusive day, to =
+       exclusive next-day (`created < "yyyy-mm-dd"` covers the whole end day). */
+    const periodParts: string[] = [];
+    if (fromQ) periodParts.push(`created >= "${fromQ.slice(0, 10)}"`);
+    if (toQ) {
+      /* bump the end date by one day so the entire "to" day is included */
+      const dEnd = new Date(toQ.slice(0, 10) + 'T00:00:00Z');
+      dEnd.setUTCDate(dEnd.getUTCDate() + 1);
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const nextDay = `${dEnd.getUTCFullYear()}-${pad(dEnd.getUTCMonth() + 1)}-${pad(dEnd.getUTCDate())}`;
+      periodParts.push(`created < "${nextDay}"`);
+    }
+    const periodJql = periodParts.length ? ' AND ' + periodParts.join(' AND ') : '';
 
-  const jql = `project in ("${project}") AND (labels is EMPTY OR labels NOT IN ("${DESK_EXCLUDE_LABEL}"))${periodJql} ORDER BY created DESC`;
-  /* ── global live-sync gate: the multi-page Jira download (the memory-
-     heavy part) runs under the process-wide concurrency cap. A caller
-     that cannot get a slot within deskSyncGate.waitMs fails FAST with
-     503 + Retry-After instead of stacking another full download —
-     memory first, throughput second (OOM hardening, 21 Dec). */
-  let issues: any[] | null = null;
+    const jql = `project in ("${project}") AND (labels is EMPTY OR labels NOT IN ("${DESK_EXCLUDE_LABEL}"))${periodJql} ORDER BY created DESC`;
+    const issues = await searchJql(jql);
+    if (!issues) return { error: 'could not load project issues from Jira', detail: jqlLastErr || upstreamNote || 'upstream unavailable' };
+    const result: any = {
+      ok: true,
+      cmd: 'desk',
+      project,
+      count: issues.length,
+      jqlTotal: jqlTotal || issues.length,
+      truncated: jqlTruncated,
+      fetchedAt: Date.now(),
+      period: { from: fromQ || null, to: toQ || null },
+      fieldIds: { direction: directionFieldId || null, title: titleFieldId || null },
+      fieldNames: { direction: directionFieldName, title: titleFieldName },
+      slaFieldIds: { resp: slaRespFieldId || null, res: slaResFieldId || null },
+      titleCandidates,
+      issues,
+    };
+    if (!hadViewerAuth && !result.truncated) {
+      try { await blob.setJSON(deskKey, { ts: Date.now(), data: result }, DESK_STALE_MAX_MS); }
+      catch { /* optional cache */ }
+    }
+    return result;
+  });
+  const pending = hadViewerAuth ? undefined : deskInFlight.get(deskKey);
+  const flight = pending || load();
+  if (!hadViewerAuth && !pending) deskInFlight.set(deskKey, flight);
   try {
-    issues = await deskSyncRun(() => searchJql(jql));
+    const result = await flight;
+    if (!result.ok) return json(result, 502);
+    return json(pending ? { ...result, period, cached: true, cacheAge: Date.now() - result.fetchedAt } : result);
   } catch (e) {
-    if (e instanceof SyncGateTimeout) {
-      /* free the herd: followers must not wait on a sync that never started */
-      if (flight) {
-        deskInFlight.delete(deskKey);
-        flight.fail(new Error('desk sync busy'));
-        flight = null;
-      }
-      return json({ error: 'Jira sync is busy — please retry shortly', busy: true }, 503, { 'Retry-After': '10' });
-    }
-    /* any other unexpected error → the standard failure path below */
+    if (e instanceof SyncGateTimeout) return busySync();
+    return json({ error: 'could not load project issues from Jira', detail: 'upstream unavailable' }, 502);
+  } finally {
+    if (!pending && deskInFlight.get(deskKey) === flight) deskInFlight.delete(deskKey);
   }
-  if (!issues) {
-    /* free the herd: followers must not wait on a dead sync */
-    if (flight) {
-      deskInFlight.delete(deskKey);
-      flight.fail(new Error(jqlLastErr || 'jira sync failed'));
-      flight = null;
-    }
-    return json({
-      error: 'could not load project issues from Jira',
-      detail: jqlLastErr || upstreamNote || 'upstream unavailable',
-    }, 502);
-  }
-
-  /* `issues` is already the FINAL slim rows — the per-page slimming above
-     runs the label/security re-filters and the last-10-public-comments pass
-     on every page THE MOMENT it arrives, so no raw material survives the
-     pagination loop (the old post-download filters + full second copy were
-     removed with them). */
-
-  const result: any = {
-    ok: true,
-    cmd: 'desk',
-    project,
-    count: issues.length,
-    jqlTotal: jqlTotal || issues.length,
-    truncated: jqlTruncated || jqlTotal > issues.length,
-    fetchedAt: Date.now(),
-    period: { from: fromQ || null, to: toQ || null },
-    fieldIds: { direction: directionFieldId || null, title: titleFieldId || null },
-    fieldNames: { direction: directionFieldName, title: titleFieldName },
-    slaFieldIds: { resp: slaRespFieldId || null, res: slaResFieldId || null },
-    titleCandidates,
-    issues,
-  };
-
-  /* release the herd: everyone who joined this sync gets the same payload */
-  if (flight) {
-    const shared = { ts: Date.now(), data: result };
-    deskInFlight.delete(deskKey);
-    flight.settle(shared);
-    flight = null;
-  }
-
-  /* publish the finished payload to the short-TTL blob cache (best-effort).
-     Only stored-cred fetches may feed the SHARED cache — a viewer-cred sync
-     reflects that one viewer's Jira scope. */
-  if (!hadViewerAuth) {
-    try {
-      await blob.setJSON(deskKey, { ts: Date.now(), data: result });
-    } catch { /* non-fatal */ }
-  }
-
-  return json(result);
 }
 
 /* ─────────── attachments for ONE issue (?cmd=deskAttach) ────────────────
@@ -984,8 +922,9 @@ function deskSlaResCycle(cf: any): DeskSlaAspect | null {
   return null;
 }
 
-function deskSlaFromField(cf: any, isResp: boolean): DeskSlaAspect | null {
+function deskSlaFromField(cf: any, isResp: boolean, preferActive = false): DeskSlaAspect | null {
   if (!cf || typeof cf !== 'object') return null;
+  if (preferActive && cf.ongoingCycle) return deskSlaCycle(cf.ongoingCycle, false);
   return isResp ? deskSlaRespCycle(cf) : deskSlaResCycle(cf);
 }
 
@@ -1005,9 +944,9 @@ function deskSlaAspectsFromIssue(issue: any): { resp: DeskSlaAspect; res: DeskSl
     if (/first response/i.test(nm)) {
       const a = deskSlaFromField(cf, true);
       if (a) resp = deskSlaGoalOverride(a, 2);
-    } else if (/resolution/i.test(nm)) {
-      const a = deskSlaFromField(cf, false);
-      if (a) res = deskSlaGoalOverride(a, 30);
+    } else if (/resolution|^time to done$/i.test(nm)) {
+      const a = deskSlaFromField(cf, false, /^time to done$/i.test(nm));
+      if (a) res = deskSlaGoalOverride(a, /^time to done$/i.test(nm) ? 16 : 30);
     }
   }
   return (resp || res) ? { resp, res } : null;
@@ -1018,10 +957,10 @@ function deskSlaFromSde(values: any): { resp: DeskSlaAspect; res: DeskSlaAspect 
   let resp: DeskSlaAspect = null;
   let res: DeskSlaAspect = null;
   for (const s of values) {
-    const active = deskSlaFromField(s, /first response/i.test(String(s?.name || '')));
+    const active = deskSlaFromField(s, /first response/i.test(String(s?.name || '')), /^time to done$/i.test(s?.name));
     if (!active) continue;
     if (/first response/i.test(String(s?.name || ''))) resp = deskSlaGoalOverride(active, 2);
-    else if (/resolution/i.test(String(s?.name || ''))) res = deskSlaGoalOverride(active, 30);
+    else if (/resolution|^time to done$/i.test(String(s?.name || ''))) res = deskSlaGoalOverride(active, /^time to done$/i.test(s.name) ? 16 : 30);
   }
   return (resp || res) ? { resp, res } : null;
 }

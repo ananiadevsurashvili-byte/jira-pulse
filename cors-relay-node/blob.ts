@@ -35,7 +35,7 @@ import { Valkey } from "./valkey.ts";
 type Store = {
   kind: string;
   getJSON(key: string): Promise<any>;
-  setJSON(key: string, value: unknown): Promise<void>;
+  setJSON(key: string, value: unknown, ttlMs?: number): Promise<void>;
   update(key: string, fn: (cur: any) => any): Promise<any>;
   incrWindow(key: string, windowMs: number): Promise<number>;
   incr(key: string): Promise<number>;
@@ -83,8 +83,25 @@ function valkeyStore(client: Valkey, prefix: string): Store {
     async getJSON(key) {
       return parseOrNull(await client.cmd('GET', k(key)));
     },
-    async setJSON(key, value) {
-      await client.cmd('SET', k(key), JSON.stringify(value ?? null));
+    async setJSON(key, value, ttlMs) {
+      const arg = JSON.stringify(value ?? null);
+      if (ttlMs !== undefined) {
+        // The shared noeviction store must retain room for sessions and
+        // settings. This is an advisory check, not a cross-pod reservation.
+        const bytes = Buffer.byteLength(arg);
+        if (bytes > 12 * 1024 * 1024) return;
+        try {
+          const info = String(await client.cmd('INFO', 'memory'));
+          const used = Number(/^used_memory:(\d+)/m.exec(info)?.[1]);
+          const max = Number(/^maxmemory:(\d+)/m.exec(info)?.[1]);
+          if (max > 0 && used + bytes > max * 0.75) return;
+        } catch {
+          // Managed instances may deny INFO. Still use the size cap and expiry.
+        }
+        await client.cmd('SET', k(key), arg, 'PX', ttlMs);
+      } else {
+        await client.cmd('SET', k(key), arg);
+      }
     },
     async update(key, fn) {
       for (let attempt = 1; attempt <= UPDATE_MAX_ATTEMPTS; attempt++) {
@@ -217,7 +234,7 @@ export async function closeStore(): Promise<void> { if (store) await store.close
 
 export const blob = {
   getJSON: (key: string): Promise<any> => active().getJSON(key),
-  setJSON: (key: string, value: unknown): Promise<void> => active().setJSON(key, value),
+  setJSON: (key: string, value: unknown, ttlMs?: number) => active().setJSON(key, value, ttlMs),
   update: (key: string, fn: (cur: any) => any): Promise<any> => active().update(key, fn),
   incrWindow: (key: string, windowMs: number): Promise<number> => active().incrWindow(key, windowMs),
   incr: (key: string): Promise<number> => active().incr(key),

@@ -39,6 +39,7 @@ import { blob } from "./blob.ts";
 import {
   CORS_HEADERS, CREDS_KEY, DESK_EXTRA_KEY, DESK_PROJECTS, ORG_EMAIL_DOMAIN, json,
   SyncGateTimeout, UPSTREAM_PAGE_BYTES, anonIssueAllowed, commentIsPublic,
+  SENSITIVE_ISSUETYPE_IDS, DESK_EXCLUDE_LABEL, cacheRead, busySync, rowBudget,
   makeSyncGate, readJsonCapped, readTextCapped, sha256Hex, singleFlightRead,
 } from "./shared.ts";
 import { deskProjects, handleDeskAttachCmd, handleDeskCmd, handleDeskSlaCmd, resetDeskProjectsCache } from "./desk.ts";
@@ -68,7 +69,7 @@ const DEFAULT_SLA_GOALS = { respHours: 2, resHours: 30 };
    and the pub master-boards replay it for EVERY published board on every
    load. Caching the finished payload makes master-all / revisits near-
    instant; ?fresh=1 bypasses and re-syncs (viewer-controlled freshness). */
-const BOARD_CACHE_KEY = "jirapulse_board_cache_v2";
+const BOARD_CACHE_KEY = "jirapulse_board_cache_v3";
 /* 10 min keeps hourly-style dashboards honest while collapsing the burst
    of N+1 synchronous requests a master-all load produces into one chain
    per board per window. */
@@ -80,7 +81,7 @@ const BOARD_CACHE_TTL = 10 * 60 * 1000;
    own budget of 2 live syncs per process is enough. On gate timeout the
    caller answers 503 + Retry-After instead of stacking memory. */
 export const { gate: boardSyncGate, run: boardSyncRun } = makeSyncGate(
-  'board', 2, 45_000, 'JP_BOARD_SYNC_MAX_CONCURRENT', 'JP_BOARD_SYNC_WAIT_MS');
+  'board', 2, 20_000, 'JP_BOARD_SYNC_MAX_CONCURRENT', 'JP_BOARD_SYNC_WAIT_MS');
 
 /* "Change Request Complexity" custom-field id: Jira instance-bound but
    effectively static, so the expensive /rest/api/3/field catalog scan
@@ -442,11 +443,18 @@ async function route(request: Request): Promise<Response> {
       /* ── SLA goals (logistics desk) ──
          GET  ?cmd=sla:get          → { goals: { respHours, resHours } }
          POST ?cmd=sla:set          body { respHours, resHours } (hours, admin token) */
-      if (cmd === 'sla:get') {
-        const goals = await blob.getJSON(SLA_KEY);
-        return json({ ok: true, goals: goals ?? DEFAULT_SLA_GOALS });
-      }
-      if (cmd === 'sla:set') {
+      if (cmd === 'sla:get' || cmd === 'sla:set') {
+        // Unscoped clients retain the original Logistics key. Claims supports
+        // both its stable project id and its existing Jira key.
+        const selector = (u.searchParams.get('project') || 'LOG').trim().toUpperCase();
+        if (!/^([A-Z][A-Z0-9_]{0,9}|\d{1,10})$/.test(selector)) return json({ error: 'invalid project' }, 400);
+        const project = selector === 'FNS' ? '12097' : selector;
+        const key = project === 'LOG' ? SLA_KEY : SLA_KEY + ':' + project;
+        if (cmd === 'sla:get') {
+          const goals = await blob.getJSON(key);
+          const defaults = project === '12097' ? { respHours: 2, resHours: 16 } : DEFAULT_SLA_GOALS;
+          return json({ ok: true, project, goals: goals ?? defaults });
+        }
         if (!(await adminAuthed(request))) return json({ error: 'admin auth required' }, 401);
         const body = await request.json().catch(() => null);
         const rh = Number(body?.respHours), sh = Number(body?.resHours);
@@ -454,7 +462,7 @@ async function route(request: Request): Promise<Response> {
           return json({ error: 'respHours/resHours must be positive hours' }, 400);
         }
         const goals = { respHours: rh, resHours: sh, savedAt: Date.now() };
-        await blob.setJSON(SLA_KEY, goals);
+        await blob.setJSON(key, goals);
         return json({ ok: true, goals });
       }
 
@@ -690,10 +698,11 @@ async function handleBoardCmd(u: URL, request: Request): Promise<Response> {
     'Accept': 'application/json',
     'User-Agent': 'JiraPulse-Relay/1.0',
   };
+  let deadline: AbortSignal;
   const get = async (path: string): Promise<Response> => {
     return await fetch(base + path, {
       method: 'GET', headers: jh, redirect: 'follow',
-      signal: AbortSignal.timeout(45_000),   /* Phase 4.1: no upstream hang */
+      signal: AbortSignal.any([deadline, AbortSignal.timeout(45_000)]),
     });
   };
 
@@ -713,218 +722,152 @@ async function handleBoardCmd(u: URL, request: Request): Promise<Response> {
     try {
       /* single-flight read (OOM hardening, 21 Dec): concurrent hits of the
          SAME board key share one store round-trip + one JSON.parse burst */
-      const cached = await singleFlightRead('boardread:' + boardKey, () => blob.getJSON(boardKey)) as any;
+      const cached = await singleFlightRead('boardread:' + boardKey, () => cacheRead(() => blob.getJSON(boardKey))) as any;
       if (cached && cached.data && cached.ts && Date.now() - cached.ts < BOARD_CACHE_TTL) {
         return json({ ...cached.data, cached: true, cacheAge: Date.now() - cached.ts });
       }
-    } catch { /* missing/corrupt cache → full sync below */ }
+    } catch (e) { if (e instanceof SyncGateTimeout) return busySync(); }
   }
 
-  /* ── 1. board context: type/location/config-filter/projects (all
-        resolved in one round-trip wave — the filter JQL fetch used to run
-        serially after the config response and stretched every uncached
-        load) ── */
-  const [boardResp, cfgResp, projectsResp, filterJql] = await Promise.all([
-    get(`/rest/agile/1.0/board/${bid}`).catch(() => null),
-    get(`/rest/agile/1.0/board/${bid}/configuration`).catch(() => null),
-    get(`/rest/agile/1.0/board/${bid}/project`).catch(() => null),
-    /* filter JQL: needs cfgResp settled first, so resolved inside the same
-       wave instead of a separate serial wait afterwards */
-    (async () => {
-      let fid: string | null = null;
-      try {
-        const cfg = cfgResp ? await readJsonCapped(cfgResp, UPSTREAM_PAGE_BYTES) : null;
-        fid = (cfg && !cfg.capped ? cfg.data?.filter?.id : null) || null;
-      } catch { /* ignore */ }
-      if (!fid) return '';
-      try {
-        const fResp = await get(`/rest/api/3/filter/${fid}`);
-        if (fResp.ok) {
-          const got = await readJsonCapped(fResp, UPSTREAM_PAGE_BYTES);
-          return (got && !got.capped ? got.data?.jql : null) || '';
-        }
-      } catch { /* ignore */ }
-      return '';
-    })(),
-  ]);
-  let projectKeys: string[] = [];
-  try {
-    /* capped parses (OOM hardening, 21 Dec): every upstream body is
-       untrusted regardless of endpoint — even "small" config endpoints */
-    const got = projectsResp ? await readJsonCapped(projectsResp, UPSTREAM_PAGE_BYTES) : null;
-    const pj = got && !got.capped ? got.data : null;
-    const vals = pj?.values || pj || [];
-    if (Array.isArray(vals)) projectKeys = vals.map((p: any) => p.key).filter(Boolean);
-  } catch { /* ignore */ }
-  if (!projectKeys.length) {
+  // Guard metadata, pagination and cache serialization with the same permit.
+  // Only identical shared-account requests may join a live load.
+  const load = () => boardSyncRun(async () => {
+    deadline = AbortSignal.timeout(90_000);
+    let filterJql = '';
     try {
-      const bgot = boardResp ? await readJsonCapped(boardResp, UPSTREAM_PAGE_BYTES) : null;
-      const loc = bgot && !bgot.capped ? bgot.data?.location : null;
-      if (loc?.projectKey) projectKeys = [loc.projectKey];
-    } catch { /* ignore */ }
-  }
-
-  /* ── 2. search: project-wide JQL first (full fields incl. resolutiondate),
-        then filter JQL, then the board issue endpoint ── */
-  const FIELDS = 'summary,status,resolutiondate,created,updated,issuetype,assignee,priority,labels';
-  /* cap raised 600 → 5000: long time ranges must return the REAL issue pool */
-  const MAX_TOTAL = 5000;
-  const withChangelog = mode === 'full';
-
-  /* discover the "Change Request Complexity" custom field id from the field catalog
-     (ids differ per Jira instance and unknown ids are silently dropped from `fields`)
-     so the complexity distribution charts work for public viewers too.
-     The catalog scan costs a full /rest/api/3/field round trip, so the result
-     is blob-cached for a day and only re-discovered live when missing/expired. */
-  let complexityFieldId = '';
-  let complexityFromCache = false;
-  try {
-    const cfCached = await blob.getJSON(COMPLEXITY_FIELD_KEY) as any;
-    if (cfCached && cfCached.id && cfCached.ts && Date.now() - cfCached.ts < COMPLEXITY_FIELD_TTL) {
-      complexityFieldId = String(cfCached.id);
-      complexityFromCache = true;
-    }
-  } catch { /* missing/corrupt cache → live discovery below */ }
-  if (!complexityFromCache) {
-    try {
-      const fResp = await get('/rest/api/3/field');
-      if (fResp.ok) {
-        /* capped parse (OOM hardening, 21 Dec) — same as the desk side */
-        const got = await readJsonCapped(fResp, UPSTREAM_PAGE_BYTES);
-        const catalog: any[] = got && !got.capped && Array.isArray(got.data) ? got.data : [];
-        const wanted = catalog.find((f) => f && f.custom && /change request complexity/i.test(f.name || ''))
-          || catalog.find((f) => f && f.custom && /complexity/i.test(f.name || ''));
-        if (wanted?.id) {
-          complexityFieldId = String(wanted.id);
-          blob.setJSON(COMPLEXITY_FIELD_KEY, { ts: Date.now(), id: complexityFieldId }).catch(() => { /* best-effort */ });
-        }
+      const cfg = await get(`/rest/agile/1.0/board/${bid}/configuration`);
+      const meta = cfg.ok ? await readJsonCapped(cfg, UPSTREAM_PAGE_BYTES) : null;
+      const fid = String(meta?.data?.filter?.id || '');
+      if (/^\d+$/.test(fid)) {
+        filterJql = 'filter = ' + fid;
+        const resp = await get('/rest/api/3/filter/' + fid);
+        const filter = resp.ok ? await readJsonCapped(resp, UPSTREAM_PAGE_BYTES) : null;
+        filterJql = String(filter?.data?.jql || '').trim() || filterJql;
       }
-    } catch { /* best-effort — charts just show "no data" without it */ }
-  }
-  /* anonymous payloads additionally carry the security field so restricted
-     issues can be dropped below (logged-in viewers keep their own scope) */
-  const SEARCH_FIELDS = (complexityFieldId ? `${FIELDS},${complexityFieldId}` : FIELDS) +
-    (hadViewerAuth ? '' : ',security');
+    } catch { /* use the board endpoint if the filter is unavailable */ }
 
-  async function searchJql(jql: string): Promise<any[] | null> {
-    const out: any[] = [];
-    let pageSize = withChangelog ? 25 : 50;
-    for (let pass = 0; pass < 6; pass++) {
-      out.length = 0;
-      let nextPageToken: string | null = null;
-      let ok = true;
-      while (out.length < MAX_TOTAL) {
-        const qp = new URLSearchParams();
-        qp.set('jql', jql);
-        qp.set('fields', SEARCH_FIELDS);
-        qp.set('maxResults', String(pageSize));
-        if (withChangelog) qp.set('expand', 'changelog');
-        if (nextPageToken) qp.set('nextPageToken', nextPageToken);
-        let resp: Response;
-        try {
-          resp = await get(`/rest/api/3/search/jql?${qp.toString()}`);
-        } catch (e) {
-          return null;
-        }
-        if (resp.status === 413 && pageSize > 1) { ok = false; }        // shrink & restart
-        else if (resp.status === 410 || resp.status === 400) return null; // endpoint disabled / bad JQL
-        else if (!resp.ok) return null;
-        else {
-          /* 8 MB streaming cap (OOM hardening, 21 Dec): an oversize page is
-             handled exactly like a Jira 413 — shrink the page and restart */
-          const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
-          if (got?.capped) { ok = false; }
-          else if (!got) { return null; }
-          else {
-            const page = got.data;
-            if (Array.isArray(page.issues)) out.push(...page.issues);
-            if (page.isLast === true || !page.nextPageToken) break;
-            nextPageToken = page.nextPageToken;
+    const FIELDS = 'summary,status,resolutiondate,created,updated,issuetype,assignee,priority,labels';
+    /* cap raised 600 → 5000: long time ranges must return the REAL issue pool */
+    const MAX_TOTAL = 5000;
+    const withChangelog = mode === 'full';
+
+    /* discover the "Change Request Complexity" custom field id from the field catalog
+       (ids differ per Jira instance and unknown ids are silently dropped from `fields`)
+       so the complexity distribution charts work for public viewers too.
+       The catalog scan costs a full /rest/api/3/field round trip, so the result
+       is blob-cached for a day and only re-discovered live when missing/expired. */
+    let complexityFieldId = '';
+    let complexityFromCache = false;
+    try {
+      const cfCached = await blob.getJSON(COMPLEXITY_FIELD_KEY + ':' + base) as any;
+      if (cfCached && cfCached.id && cfCached.ts && Date.now() - cfCached.ts < COMPLEXITY_FIELD_TTL) {
+        complexityFieldId = String(cfCached.id);
+        complexityFromCache = true;
+      }
+    } catch { /* missing/corrupt cache → live discovery below */ }
+    if (!complexityFromCache) {
+      try {
+        const fResp = await get('/rest/api/3/field');
+        if (fResp.ok) {
+          /* capped parse (OOM hardening, 21 Dec) — same as the desk side */
+          const got = await readJsonCapped(fResp, UPSTREAM_PAGE_BYTES);
+          const catalog: any[] = got && !got.capped && Array.isArray(got.data) ? got.data : [];
+          const wanted = catalog.find((f) => f && f.custom && /change request complexity/i.test(f.name || ''))
+            || catalog.find((f) => f && f.custom && /complexity/i.test(f.name || ''));
+          if (wanted?.id) {
+            complexityFieldId = String(wanted.id);
+            blob.setJSON(COMPLEXITY_FIELD_KEY + ':' + base, { ts: Date.now(), id: complexityFieldId }, COMPLEXITY_FIELD_TTL).catch(() => { /* best-effort */ });
           }
         }
-        if (!ok) break;
+      } catch { /* best-effort — charts just show "no data" without it */ }
+    }
+    /* anonymous payloads additionally carry the security field so restricted
+       issues can be dropped below (logged-in viewers keep their own scope) */
+    const SEARCH_FIELDS = (complexityFieldId ? `${FIELDS},${complexityFieldId}` : FIELDS) +
+      (hadViewerAuth ? '' : ',security');
+    let truncated = false;
+    const allowed = (i: any) => hadViewerAuth || (i?.fields && i.fields.security == null &&
+      !SENSITIVE_ISSUETYPE_IDS.includes(String(i.fields.issuetype?.id || '')) &&
+      !(i.fields.labels || []).some((l: string) => String(l).toLowerCase() === DESK_EXCLUDE_LABEL.toLowerCase()));
+
+    async function pages(jql: string): Promise<any[] | null> {
+      const out: any[] = [];
+      const fits = rowBudget();
+      const tokens = new Set<string>();
+      let size = withChangelog ? 25 : 50;
+      let offset = 0, token = '';
+      for (;;) {
+        const qp = new URLSearchParams({ fields: SEARCH_FIELDS, maxResults: String(size) });
+        if (withChangelog) qp.set('expand', 'changelog');
+        if (jql) {
+          qp.set('jql', jql);
+          if (token) qp.set('nextPageToken', token);
+        } else qp.set('startAt', String(offset));
+        const endpoint = jql ? '/rest/api/3/search/jql' : `/rest/agile/1.0/board/${bid}/issue`;
+        const res = await get(endpoint + '?' + qp).catch(() => null);
+        if (!res) return null;
+        const got = res.ok ? await readJsonCapped(res, UPSTREAM_PAGE_BYTES) : null;
+        if (!res.ok) await res.body?.cancel().catch(() => {});
+        if ((res.status === 413 || got?.capped) && size > 1) {
+          size = Math.max(1, Math.floor(size / 2));
+          continue;
+        }
+        const page = got?.data;
+        if (!Array.isArray(page?.issues)) return null;
+        for (const issue of page.issues) {
+          if (++offset > MAX_TOTAL) { truncated = true; return out; }
+          if (!allowed(issue)) continue;
+          // Dashboard code only consumes status transitions. Keep the original
+          // history count so missing pages cannot masquerade as complete history.
+          const log = issue.changelog;
+          if (Array.isArray(log?.histories)) {
+            const histories = log.histories;
+            const compact = histories.map((h: any) => ({
+              created: h.created,
+              items: (h.items || []).filter((it: any) => String(it.field).toLowerCase() === 'status')
+                .map(({ field, from, fromString, to, toString }: any) => ({ field, from, fromString, to, toString })),
+            })).filter((h: any) => h.items.length);
+            issue.changelog = { ...log, histories: compact, loadedCount: histories.length };
+          }
+          if (!fits(issue)) { truncated = true; return out; }
+          out.push(issue);
+        }
+        if (page.isLast === true) return out;
+        if (jql) {
+          token = page.nextPageToken || '';
+          if (!token) return page.isLast === false ? null : out;
+          if (tokens.has(token) || tokens.size >= MAX_TOTAL) return null;
+          tokens.add(token);
+        } else {
+          if (typeof page.total === 'number' && offset >= page.total) return out;
+          if (!page.issues.length) return page.isLast === false || page.total > offset ? null : out;
+        }
+        if (offset >= MAX_TOTAL) { truncated = true; return out; }
       }
-      if (ok) return out.slice(0, MAX_TOTAL);
-      pageSize = Math.max(1, Math.floor(pageSize / 2));
     }
-    return null;
-  }
 
-  async function fetchBoardIssues(cap = MAX_TOTAL): Promise<any[] | null> {
-    const out: any[] = [];
-    let startAt = 0;
-    while (out.length < cap) {
-      const resp = await get(`/rest/agile/1.0/board/${bid}/issue?startAt=${startAt}&maxResults=50&fields=${encodeURIComponent(SEARCH_FIELDS)}`).catch(() => null);
-      if (!resp || !resp.ok) return out.length ? out : null;
-      /* same 8 MB streaming cap — insurance for the fixed 50-row page */
-      const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
-      if (!got || got.capped) return out.length ? out : null;
-      const page = got.data;
-      const vals = Array.isArray(page.issues) ? page.issues : [];
-      out.push(...vals);
-      const total = typeof page.total === 'number' ? page.total : null;
-      if (!vals.length || page.isLast === true) break;
-      if (total !== null && startAt + vals.length >= total) break;
-      startAt += vals.length;
+    let issues = filterJql ? await pages(filterJql) : null;
+    const source = issues ? 'filter-search' : 'board-endpoint';
+    if (!issues) issues = await pages('');
+    if (!issues) return null;
+    const payload = {
+      ok: true, boardId: bid, source, mode, truncated,
+      hasChangelog: issues.some(i => i?.changelog?.histories?.length),
+      count: issues.length, fetchedAt: Date.now(), issues,
+    };
+    if (!hadViewerAuth && !truncated) {
+      try { await blob.setJSON(boardKey, { ts: Date.now(), data: payload }, BOARD_CACHE_TTL); }
+      catch { /* cache is optional */ }
     }
-    return out.slice(0, cap);
-  }
-
-  /* every live download runs under the board gate (OOM hardening, 21 Dec):
-     at most boardSyncGate.limit concurrent syncs per process; a caller
-     that cannot get a slot inside the wait budget fails FAST instead of
-     stacking memory. searchJql/fetchBoardIssues return null on failure —
-     the ONLY throw here is the gate timeout → 503 + Retry-After. */
-  let issues: any[] | null = null;
-  let source = '';
+    return payload;
+  });
   try {
-    if (projectKeys.length) {
-      issues = await boardSyncRun(() => searchJql(`project in (${projectKeys.map((k) => `"${k}"`).join(', ')}) ORDER BY created DESC`));
-      if (issues) source = 'projects-search';
-    }
-    if (!issues && filterJql) {
-      issues = await boardSyncRun(() => searchJql(filterJql));
-      if (issues) source = 'filter-search';
-    }
-    if (!issues) {
-      issues = await boardSyncRun(() => fetchBoardIssues());
-      if (issues) source = 'board-endpoint';
-    }
+    const payload = hadViewerAuth ? await load() : await singleFlightRead('boardlive:' + boardKey, load);
+    return payload ? json(payload) : json({ error: 'Board load incomplete. Retry shortly.' }, 502);
   } catch (e) {
-    if (e instanceof SyncGateTimeout) {
-      return json({ error: 'Jira sync is busy — please retry shortly', busy: true }, 503, { 'Retry-After': '10' });
-    }
+    if (e instanceof SyncGateTimeout) return busySync();
     throw e;
   }
-  if (!issues) return json({ error: 'could not load board issues from Jira' }, 502);
-
-  /* anonymous viewers must not see security-restricted issues even on a
-     published board (the stored read-only integration identity can see
-     them — the anonymous human must not) */
-  if (!hadViewerAuth) {
-    issues = issues.filter((i) => i?.fields?.security == null);
-  }
-
-  const hasChangelog = issues.some((i) => i?.changelog?.histories?.length);
-
-  const payload = {
-    ok: true,
-    boardId: bid,
-    source,
-    mode,
-    hasChangelog,
-    count: issues.length,
-    fetchedAt: Date.now(),
-    issues,
-  };
-  /* store the finished payload (best-effort — a failed write just means the
-     next request pays the full chain again). Only stored-cred fetches may
-     feed the SHARED cache: a viewer-cred fetch reflects that one viewer's
-     Jira scope and would leak it to every other caller. */
-  if (!hadViewerAuth) {
-    try { await blob.setJSON(boardKey, { ts: Date.now(), data: payload }); } catch { /* ignore */ }
-  }
-  return json(payload);
 }
 
 

@@ -57,8 +57,8 @@ const R: any = await import('./_combined.ts');
 
 const CREDS_KEY = R.CREDS_KEY as string;
 const PUB_KEY = R.PUB_KEY as string;
-const BOARD_CACHE_KEY = 'jirapulse_board_cache_v2';
-const DESK_CACHE_KEY = 'jirapulse_desk_cache_v5';
+const BOARD_CACHE_KEY = 'jirapulse_board_cache_v3';
+const DESK_CACHE_KEY = 'jirapulse_desk_cache_v6';
 const JIRA = 'https://test.atlassian.net';
 const RELAY = 'https://jirapulse-test.caucasusauto.com/api/';
 const ADMIN_EMAIL = 'anania.devsurashvili@caucasusauto.com';
@@ -579,7 +579,7 @@ async function testDeskStaleServeAndBgRefresh() {
   }));
   const res1 = await handlerUrl('?cmd=desk&project=LOG&domain=test.atlassian.net');
   assert.equal(res1.status, 200);   /* seeds the shared cache */
-  const deskKey = DESK_CACHE_KEY + ':anon:LOG';
+  const deskKey = DESK_CACHE_KEY + ':anon:test.atlassian.net:LOG';
   const seed = await blobMock.getJSON(deskKey) as any;
   assert.ok(seed && seed.ts, 'cache entry seeded by the first sync');
   /* age it to 2h — inside the 4h stale window */
@@ -1966,7 +1966,7 @@ async function testDeskGateTimeoutFastFail() {
   const defers: Array<() => void> = [];
   let hangCount = 0;
   const fromC = tsStamp(21), toC = tsStamp(22);
-  const keyC = DESK_CACHE_KEY + ':anon:LOG:' + fromC + '..' + toC;
+  const keyC = DESK_CACHE_KEY + ':anon:test.atlassian.net:LOG:' + fromC.slice(0,10) + '..' + toC.slice(0,10);
   try {
     R.deskSyncGate.waitMs = 250;
     upstream.routes.set(SEARCH_ROUTE_KEY, async () => {
@@ -2132,7 +2132,11 @@ async function testStaticCappedParses() {
   /* every upstream body read goes through the capped readers */
   assert.ok((dk.match(/readJsonCapped\(/g) || []).length >= 7,
     'desk.ts must parse every upstream body through the capped reader');
-  assert.ok((rs.match(/readJsonCapped\(/g) || []).length >= 11,
+  // Project enumeration and duplicated pagination were removed from the board loader.
+  // Check each remaining board parser explicitly as well as the no-bare-read rules.
+  const loader = rs.slice(rs.indexOf('async function handleBoardCmd'), rs.indexOf('const LG_LOGINS_KEY'));
+  for (const name of ['cfg','resp','fResp','res']) assert.ok(loader.includes('readJsonCapped(' + name + ', UPSTREAM_PAGE_BYTES)'));
+  assert.ok((rs.match(/readJsonCapped\(/g) || []).length >= 8,
     'relay-source.ts must parse every upstream body through the capped reader');
   assert.ok((rs.match(/readTextCapped\(/g) || []).length >= 1,
     'relay-source.ts error-path text reads must be capped too');
@@ -2237,7 +2241,8 @@ await test('30 Nov round 3 — trusted-IP identity, CSP strictness, no inline sc
 await test('Org-mail sender — gmail-rest helper + admin mail cmds', testOrgMail);
 await test('k8s backend — Node server: third-party-free, real smoke, store, email', testNodeContainer);
 await test('multi-replica safety — atomic updates, exact limits, config epoch', testMultiReplica);
-await test('Valkey store contract (opt-in)', testValkeyStore);
+if (process.env.JP_TEST_VALKEY_URL) await test('Valkey store contract (opt-in)', testValkeyStore);
+else console.log('Valkey integration skipped (no isolated service)');
 await test('node --check on all shipped bundles', testSyntax);
 await test('OOM hardening r2 — desk sync gate caps concurrent distinct-window syncs', testDeskGateConcurrencyCap);
 await test('OOM hardening r2 — desk gate timeout fast-fails with 503 busy and frees the flight', testDeskGateTimeoutFastFail);
@@ -2245,6 +2250,7 @@ await test('OOM hardening r2 — board sync gate caps syncs and fast-fails with 
 await test('OOM hardening r2 — mixed stress burst stays bounded with zero zombies', testOomStress);
 await test('OOM hardening r2 — static: capped parses, streaming respond, gates wired', testStaticCappedParses);
 await test('OOM hardening r2 — real node:http server streams through respond()', testStreamingRespondSmoke);
+await test('Offline reporting integration', async () => { execFileSync(process.execPath, [join(HERE,'reporting.ts')], {stdio:'inherit'}); });
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
 if (failures.length) {
   console.log('failed: ' + failures.join(' | '));

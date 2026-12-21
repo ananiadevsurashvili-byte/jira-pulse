@@ -30,7 +30,7 @@ export const DESK_FIELDS_BASE = "summary,description,status,resolution,resolutio
    gate went live — stale v4 entries may still contain type-11633 records.
    Bumping the version makes every old blob unreachable in one stroke and
    the first post-deploy viewer rebuilds the cache from Jira (screened). */
-export const DESK_CACHE_KEY = "jirapulse_desk_cache_v5";
+export const DESK_CACHE_KEY = "jirapulse_desk_cache_v6";
 /* Anonymous (viewer-without-creds) desk-family reads are restricted to these
    project keys — the stored read-only creds must not become a loophole for
    enumerating other Jira/JSM projects. The logistics desk and its admin both
@@ -58,11 +58,55 @@ export const CORS_HEADERS = {
   'Access-Control-Max-Age': '86400',
 };
 
-export function json(obj: unknown, status: number, extraHeaders?: Record<string, string>): Response {
-  return new Response(JSON.stringify(obj), {
+// Generate JSON in small pieces. Concurrent readers of the same issue array
+// reuse serialized text, never a Response or a mutable stream.
+const encodedPages = new WeakMap<any[], Map<number, { text: string; next: number }>>();
+function issueStream(obj: any): ReadableStream<Uint8Array> {
+  const { issues, ...meta } = obj;
+  const prefix = JSON.stringify(meta).slice(0, -1);
+  const encoder = new TextEncoder();
+  let chunks = encodedPages.get(issues);
+  if (!chunks) { chunks = new Map(); encodedPages.set(issues, chunks); }
+  let pos = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      let part = chunks!.get(pos);
+      if (!part) {
+        let next = pos, text = '';
+        while (next < issues.length && text.length < 32_768) {
+          text += (next ? ',' : '') + (JSON.stringify(issues[next]) ?? 'null');
+          next++;
+        }
+        part = { text, next };
+        chunks!.set(pos, part);
+      }
+      const head = pos ? '' : prefix + (prefix === '{' ? '' : ',') + '"issues":[';
+      pos = part.next;
+      const last = pos === issues.length;
+      controller.enqueue(encoder.encode(head + part.text + (last ? ']}' : '')));
+      if (last) controller.close();
+    },
+  }, { highWaterMark: 0 });
+}
+
+export function json(obj: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  const body = Array.isArray((obj as any)?.issues) ? issueStream(obj) : JSON.stringify(obj);
+  return new Response(body, {
     status,
     headers: { 'Content-Type': 'application/json', ...CORS_HEADERS, ...(extraHeaders || {}) },
   });
+}
+
+// Page limits alone cannot bound a many-page result. Count the wire size
+// as rows arrive, before retaining another page of histories or comments.
+export function rowBudget() {
+  let bytes = 0;
+  const limit = 16 * 1024 * 1024;
+  return (row: any) => (bytes += Buffer.byteLength(JSON.stringify(row)) + 1) <= limit;
+}
+
+export function busySync(): Response {
+  return json({ error: 'Jira sync is busy — please retry shortly', busy: true }, 503, { 'Retry-After': '10' });
 }
 
 /* SHA-256 hex digest helper — session tokens, email codes and rate-limit
@@ -234,8 +278,8 @@ export function makeSyncGate(
 ): SyncGateHandle {
   const queue: (() => void)[] = [];
   const gate = {
-    limit: Math.max(1, Number(process.env[envLimit] || defaultLimit)),
-    waitMs: Number(process.env[envWait] || defaultWaitMs),
+    limit: positiveInt(process.env[envLimit], defaultLimit, 8),
+    waitMs: positiveInt(process.env[envWait], defaultWaitMs, 120_000),
     active: 0,
     queued: (): number => queue.length,
   };
@@ -244,6 +288,7 @@ export function makeSyncGate(
       gate.active += 1;
       return Promise.resolve();
     }
+    if (queue.length >= 24) return Promise.reject(new SyncGateTimeout(label));
     return new Promise<void>((resolve, reject) => {
       const entry = () => { clearTimeout(timer); gate.active += 1; resolve(); };
       const timer = setTimeout(() => {
@@ -265,6 +310,16 @@ export function makeSyncGate(
   };
   return { gate, run };
 }
+
+function positiveInt(value: string | undefined, fallback: number, max: number): number {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 && n <= max ? n : fallback;
+}
+
+// Cache hits for different keys also allocate parsed objects. Keep these
+// separate from live downloads, so hits can still get through during a sync.
+const cacheGate = makeSyncGate('cache', 2, 10_000, 'JP_CACHE_READ_MAX', 'JP_CACHE_READ_WAIT_MS');
+export const cacheRead = cacheGate.run;
 
 /* One comment-visibility policy for every response backed by the stored
    integration account (30 Nov review H2): a comment may reach anonymous or
