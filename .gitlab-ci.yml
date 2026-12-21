@@ -75,9 +75,16 @@ deploy_valkey_production:
   when: manual
 
 # ── backend tests: full offline suite + store contract on a real Valkey ───
+# Tagged k8s-runnner-prod on purpose: this job is untagged-unfriendly —
+# the instance runners that accept untagged jobs are shared with the whole
+# GitLab instance and can stay saturated for hours, leaving the job
+# pending forever and blocking the deploy stage. k8s-runnner-prod is
+# dedicated to this project and demonstrably keeps up (builds + deploys).
 backend_tests:
   image: node:24-alpine
   stage: build
+  tags:
+    - k8s-runnner-prod
   services:
     - name: public.ecr.aws/valkey/valkey:8.1-alpine
       alias: valkey
