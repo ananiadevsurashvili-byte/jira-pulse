@@ -126,8 +126,8 @@ verify_prod_desk:
   script:
     - export KUBECONFIG=/home/gitlab-runner/prodcluster/config
     - POD=$(kubectl -n main get pods -o name | grep backend | head -n1 | cut -d/ -f2)
-    - echo "backend pod: $POD"
-    - kubectl -n main get pod "$POD" -o jsonpath='image: {.spec.containers[0].image}{"\n"}'
+    - IMG=$(kubectl -n main get pod "$POD" -o jsonpath='{.spec.containers[0].image}')
+    - echo "backend pod $POD runs image $IMG"
     - |
       cat > /tmp/probe.mjs <<'PROBE_EOF'
       import { mintSession } from "file:///app/auth.ts";
