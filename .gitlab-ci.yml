@@ -95,3 +95,136 @@ backend_tests:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# ── production verification: claims desk (Jira project ID 12097) ──────────
+# Fully automated post-deploy end-to-end probe — replaces the manual
+# "open the page and look" step. Execs into the RUNNING backend pod (same
+# kubeconfig the deploy jobs use), mints a throwaway verification session
+# with the app's own mintSession(), and exercises the desk endpoint exactly
+# like a signed-in viewer:
+#   1. anonymous desk 12097        → must 401 (org session gate, by design)
+#   2. session desk 12097 (30-day) → must 200 with live FNS rows and ZERO
+#                                     sensitive-case types (11633) inside
+#   3. session desk LOG            → must 200 (legacy letter-key control)
+#   4. unpublished project         → must 403 even with a valid session
+#   5. cross-check vs raw Jira     → every 11633 issue Jira knows about in
+#                                     project 12097 (stored read-only creds)
+#                                     must be ABSENT from the desk payload
+# Prints only aggregates (status / counts / issue keys) — no customer
+# payload ever reaches the CI log. The throwaway session is dropped in a
+# finally block, so no residue stays in the sessions blob.
+verify_prod_desk:
+  image: dtzar/helm-kubectl:3.14.4
+  stage: deploy
+  tags:
+    - k8s-runnner-prod
+  when: manual
+  only:
+    refs:
+      - main
+      - master
+  script:
+    - export KUBECONFIG=/home/gitlab-runner/prodcluster/config
+    - POD=$(kubectl -n main get pods -o name | grep backend | head -n1 | cut -d/ -f2)
+    - echo "backend pod: $POD"
+    - kubectl -n main get pod "$POD" -o jsonpath='image: {.spec.containers[0].image}{"\n"}'
+    - |
+      cat > /tmp/probe.mjs <<'PROBE_EOF'
+      import { mintSession } from "file:///app/auth.ts";
+      import { blob } from "file:///app/blob.ts";
+      import { CREDS_KEY, sha256Hex } from "file:///app/shared.ts";
+
+      const EMAIL = "ci-verify@caucasusauto.com";
+      const BASE = "http://127.0.0.1:8787/api";
+      const SESSIONS_KEY = "jirapulse_sessions_v1";
+      let token = null;
+      let failed = false;
+      const err = (s) => String(s || "").slice(0, 120);
+
+      async function call(path, withSession) {
+        const headers = {};
+        if (withSession) headers["x-jp-session"] = token;
+        const r = await fetch(BASE + path, { headers, signal: AbortSignal.timeout(180000) });
+        const body = await r.json().catch(() => null);
+        return { status: r.status, body };
+      }
+      const pad = (n) => String(n).padStart(2, "0");
+      const iso = (d) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.000+0000`;
+
+      try {
+        token = await mintSession(EMAIL, "email");
+
+        /* 1 — anonymous parity: session gate must deny */
+        const anon = await call("/?cmd=desk&project=12097", false);
+        console.log("PROBE 1) anon desk 12097 ->", anon.status, err(anon.body?.error));
+
+        /* 2 — the real viewer path: signed-in, 30-day window (default view) */
+        const from = iso(new Date(Date.now() - 30 * 86400000));
+        const to = iso(new Date(Date.now() + 86400000));
+        const d = await call(`/?cmd=desk&project=12097&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, true);
+        const issues = Array.isArray(d.body?.issues) ? d.body.issues : [];
+        const sensInDesk = issues.filter((i) => String(i?.fields?.issuetype?.id || "") === "11633").length;
+        console.log("PROBE 2) desk 12097 (session) ->", d.status, "count:", d.body?.count, "jqlTotal:", d.body?.jqlTotal, "sensitive11633 in payload:", sensInDesk, "sample:", issues.slice(0, 3).map((i) => i.key).join(","));
+
+        /* 3 — control: the legacy letter-key desk must keep working */
+        const l = await call(`/?cmd=desk&project=LOG&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, true);
+        console.log("PROBE 3) desk LOG (session) ->", l.status, "count:", l.body?.count);
+
+        /* 4 — allowlist still bounds signed-in viewers too */
+        const u = await call("/?cmd=desk&project=ZZZNOPE", true);
+        console.log("PROBE 4) desk ZZZNOPE (session) ->", u.status, err(u.body?.error));
+
+        /* 5 — sensitive-type filter cross-checked against raw Jira */
+        const stored = await blob.getJSON(CREDS_KEY);
+        if (stored?.domain && stored?.email && stored?.token) {
+          const dom = String(stored.domain).replace(/^https?:\/\//, "").replace(/\/+$/, "");
+          const auth = "Basic " + Buffer.from(stored.email + ":" + stored.token).toString("base64");
+          const jql = 'project in ("12097") AND issuetype = 11633';
+          const jr = await fetch(`https://${dom}/rest/api/2/search?maxResults=0&jql=${encodeURIComponent(jql)}`, { headers: { Authorization: auth, Accept: "application/json" }, signal: AbortSignal.timeout(30000) });
+          const jb = await jr.json().catch(() => null);
+          const rawSens = Number(jb?.total ?? -1);
+          console.log("PROBE 5) raw Jira 12097 sensitive(11633) total:", rawSens, "(http " + jr.status + ")");
+          if (rawSens > 0) {
+            const jr2 = await fetch(`https://${dom}/rest/api/2/search?maxResults=100&fields=key&jql=${encodeURIComponent(jql)}`, { headers: { Authorization: auth, Accept: "application/json" }, signal: AbortSignal.timeout(30000) });
+            const jb2 = await jr2.json().catch(() => null);
+            const sensKeys = (jb2?.issues || []).map((i) => i.key);
+            const deskKeys = new Set(issues.map((i) => i.key));
+            const leaked = sensKeys.filter((k) => deskKeys.has(k));
+            console.log("PROBE 5a) sensitive keys present in desk payload:", leaked.length ? leaked.join(",") : "none — filter holds");
+            failed = failed || leaked.length > 0;
+          } else if (rawSens === 0) {
+            console.log("PROBE 5a) no sensitive issues currently exist in 12097 (filter trivially holds)");
+          } else {
+            console.log("PROBE 5a) WARN: raw Jira sensitive-count unavailable");
+          }
+        } else {
+          console.log("PROBE 5) SKIP raw-Jira cross-check (no stored creds in blob)");
+        }
+
+        failed = failed
+          || anon.status !== 401
+          || d.status !== 200 || d.body?.ok !== true || sensInDesk !== 0
+          || l.status !== 200
+          || u.status !== 403;
+        console.log("PROBE RESULT:", failed ? "FAIL" : "PASS");
+      } catch (e) {
+        console.log("PROBE ERROR:", err(e?.name), err(e?.message || e));
+        failed = true;
+      } finally {
+        if (token) {
+          try {
+            const hash = await sha256Hex(token);
+            await blob.update(SESSIONS_KEY, (cur) => {
+              if (!cur) return undefined;
+              delete cur[hash];
+              return cur;
+            });
+            console.log("PROBE: verification session dropped");
+          } catch (e) {
+            console.log("PROBE WARNING: session cleanup failed:", err(e?.message || e));
+          }
+        }
+      }
+      process.exit(failed ? 1 : 0);
+      PROBE_EOF
+    - kubectl -n main exec -i "$POD" -- node --input-type=module < /tmp/probe.mjs
