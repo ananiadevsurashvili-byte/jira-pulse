@@ -136,8 +136,11 @@ verify_prod_desk:
     - |
       cat > /tmp/probe.mjs <<'PROBE_EOF'
       import { mintSession } from "file:///app/auth.ts";
-      import { blob } from "file:///app/blob.ts";
+      import { bindStoreFromEnv, blob } from "file:///app/blob.ts";
       import { CREDS_KEY, sha256Hex } from "file:///app/shared.ts";
+
+      /* standalone process: bind the same store the server binds at boot */
+      bindStoreFromEnv("jirapulse-data");
 
       const EMAIL = "ci-verify@caucasusauto.com";
       const BASE = "http://127.0.0.1:8787/api";
