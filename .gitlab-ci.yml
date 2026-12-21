@@ -188,12 +188,13 @@ verify_prod_desk:
           const dom = String(stored.domain).replace(/^https?:\/\//, "").replace(/\/+$/, "");
           const auth = "Basic " + Buffer.from(stored.email + ":" + stored.token).toString("base64");
           const jql = 'project in ("12097") AND issuetype = 11633';
-          const jr = await fetch(`https://${dom}/rest/api/2/search?maxResults=0&jql=${encodeURIComponent(jql)}`, { headers: { Authorization: auth, Accept: "application/json" }, signal: AbortSignal.timeout(30000) });
+          /* v2 /search is retired (410) — use the current v3 endpoints */
+          const jr = await fetch(`https://${dom}/rest/api/3/search/approximate-count`, { method: "POST", headers: { Authorization: auth, Accept: "application/json", "Content-Type": "application/json" }, body: JSON.stringify({ jql }), signal: AbortSignal.timeout(30000) });
           const jb = await jr.json().catch(() => null);
-          const rawSens = Number(jb?.total ?? -1);
-          console.log("PROBE 5) raw Jira 12097 sensitive(11633) total:", rawSens, "(http " + jr.status + ")");
+          const rawSens = Number(jb?.count ?? -1);
+          console.log("PROBE 5) raw Jira 12097 sensitive(11633) count:", rawSens, "(http " + jr.status + ")");
           if (rawSens > 0) {
-            const jr2 = await fetch(`https://${dom}/rest/api/2/search?maxResults=100&fields=key&jql=${encodeURIComponent(jql)}`, { headers: { Authorization: auth, Accept: "application/json" }, signal: AbortSignal.timeout(30000) });
+            const jr2 = await fetch(`https://${dom}/rest/api/3/search/jql`, { method: "POST", headers: { Authorization: auth, Accept: "application/json", "Content-Type": "application/json" }, body: JSON.stringify({ jql, maxResults: 100, fields: ["key"] }), signal: AbortSignal.timeout(30000) });
             const jb2 = await jr2.json().catch(() => null);
             const sensKeys = (jb2?.issues || []).map((i) => i.key);
             const deskKeys = new Set(issues.map((i) => i.key));
