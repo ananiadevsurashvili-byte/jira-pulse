@@ -41,10 +41,10 @@ const PUBLISH_DOMAIN = 'caucasusauto.com';   /* allowed email domain */
 const GOOGLE_CLIENT_ID = '671098966570-21bp1aeud5o2glbjsliif3foi6n71gmh.apps.googleusercontent.com';
 
 const JIRA_DOMAIN = 'caucasusauto.atlassian.net';   /* link base for issue keys */
-/* Staging phase-1 config (18 Dec): default = the Jira PROJECT ID 12097
+/* Claims config (production, 21 Dec): default = the Jira PROJECT ID 12097
    while Jira still serves the FNS key. Renaming the key later is then an
-   invisible change for this page: the id never moves. Production keeps
-   its FNS default until the explicitly approved production cutover. */
+   invisible change for this page: the id never moves. The relay desk
+   allowlist pins the same id (see cors-relay-node/shared.ts). */
 const CLAIMS_PROJECT_DEFAULT = '12097';               /* Jira project ID (claims) */
 /* v3 rename-safety (17 Dec): the saved ?project= override lives in a NEW
    localStorage key, so every browser whose v2 slot still holds old FNS-era

@@ -37,7 +37,11 @@ export const DESK_CACHE_KEY = "jirapulse_desk_cache_v5";
    hardcode DESK_PROJECT = 'LOG'; add a key here if a second desk goes live. */
 /* built-in desk allowlist (base set); the admin can extend it at runtime
    via ?cmd=desk:allow (blob-backed extra list, see DESK_EXTRA_KEY) */
-export const DESK_PROJECTS = new Set(["LOG"]);
+/* Claims desk ships pinned: Jira project ID 12097 (FNS key today — the id
+   survives a later rename). Pinning it in code means the allowlist arrives
+   WITH the deploy itself and no one-time ?cmd=desk:allow admin call is
+   needed after each fresh cluster/redeploy. */
+export const DESK_PROJECTS = new Set(["LOG", "12097"]);
 /* blob key holding the admin-added desk projects (merged with DESK_PROJECTS) */
 export const DESK_EXTRA_KEY = "jirapulse_desk_projects_extra_v1";
 /* 60s made every incognito visit pay the full multi-minute desk sync

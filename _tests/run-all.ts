@@ -508,6 +508,8 @@ async function testPhase3() {
   const set = await R.publishedProjects(true);
   assert.ok(!set.has('ZZZ') && !set.has('YYY'), 'stale allowlist entries must NOT survive a failed rebuild');
   assert.ok(set.has('LOG'), 'fail-closed allowlist keeps the static built-in desk projects');
+  const baseDesk = R.DESK_PROJECTS;
+  assert.ok(baseDesk.has('12097'), 'claims desk (Jira project ID 12097) must ship pinned in the built-in allowlist');
 
   /* 5c. desk handlers deny restricted + internal issues for anonymous reads */
   resetState(); seedStandardWorld();
