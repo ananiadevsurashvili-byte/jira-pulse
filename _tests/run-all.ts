@@ -1871,6 +1871,348 @@ async function testSyntax() {
   }
 }
 
+/* ══════════ 5m–5r. OOM hardening round 2 — sync gates + streaming ══════════
+   Priority order (user directive, 22 Dec): the pod must NEVER OOM again —
+   even if that means queuing, serializing or REFUSING syncs under load.
+   Throughput is explicitly secondary. These tests prove the hardening
+   holds from every angle:
+     a) at most `deskSyncGate.limit` DISTINCT desk syncs execute at once —
+        the rest queue, and every caller still gets its 200;
+     b) a caller that cannot get a slot fails FAST with 503 + Retry-After +
+        {busy:true} instead of stacking another full download, and leaves
+        NO zombie flight behind;
+     c) the board side obeys the same cap and the same fast-fail contract;
+     d) a mixed stress burst (16 desk windows + 8 board calls at once) stays
+        bounded end-to-end: bounded Jira load, idle gates, zero zombies;
+     e) static: every upstream parse stays capped, respond() streams, and
+        both live-sync paths run under their process-wide gates;
+     f) the real node:http server streams a response through respond()
+        end-to-end (listener → relayFetch → pipeline → socket). */
+
+const SEARCH_ROUTE_KEY = 'test.atlassian.net/rest/api/3/search/jql';
+function saveSearchRoute(): any { return upstream.routes.get(SEARCH_ROUTE_KEY); }
+function restoreSearchRoute(saved: any): void {
+  if (saved) upstream.routes.set(SEARCH_ROUTE_KEY, saved);
+  else upstream.routes.delete(SEARCH_ROUTE_KEY);
+}
+/* from/to must survive searchParams decoding as `...T00:00:00.000+0000`
+   (TS_RE shape) — so `:` and `+` must be percent-encoded in the query. */
+const encQ = (s: string) => s.replace(/:/g, '%3A').replace(/\+/g, '%2B');
+const deskQ = (from: string, to: string) =>
+  '?cmd=desk&project=LOG&domain=test.atlassian.net&from=' + encQ(from) + '&to=' + encQ(to);
+const tsStamp = (day: number) =>
+  '2026-02-' + String(day).padStart(2, '0') + 'T00:00:00.000+0000';
+/* wait until a gate is fully idle (slots free, queue empty) */
+async function settleGate(g: any): Promise<void> {
+  for (let i = 0; i < 100 && (g.active > 0 || g.queued() > 0); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+/* a rejection guard so a broken (never-failing) caller cannot hang the suite */
+function failFastGuard(ms: number, msg: string): { guard: Promise<never>; cancel: () => void } {
+  let t: any;
+  const guard = new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Error(msg)), ms); });
+  return { guard, cancel: () => clearTimeout(t) };
+}
+
+/* ── 5m. desk gate: concurrent DISTINCT-window syncs run capped ────────
+   The old herd problem: N different ?from=..&to=.. windows each fired a
+   full multi-page download simultaneously. Now they must queue. */
+async function testDeskGateConcurrencyCap() {
+  console.log('\n[5m] Desk sync gate — distinct-window syncs capped at the gate limit, everyone still served');
+  resetState(); seedStandardWorld(); await R.setEnforceFlag(false);
+  const saved = saveSearchRoute();
+  let inflight = 0, maxInflight = 0, searchCalls = 0;
+  try {
+    upstream.routes.set(SEARCH_ROUTE_KEY, async () => {
+      searchCalls++;
+      inflight++;
+      if (inflight > maxInflight) maxInflight = inflight;
+      await new Promise((r) => setTimeout(r, 120));
+      inflight--;
+      return { status: 200, json: { issues: [], total: 0, isLast: true } };
+    });
+    /* 6 different from/to windows → 6 different deskKeys → 6 live syncs,
+       all fired at once; the gate must let at most `limit` run. */
+    const callers = [1, 2, 3, 4, 5, 6].map((d) =>
+      handlerUrl(deskQ(tsStamp(d), tsStamp(d + 10))).then(async (res) => ({
+        status: res.status, body: await res.json() as any,
+      })));
+    const results = await Promise.all(callers);
+    for (const r of results) {
+      assert.equal(r.status, 200, 'every queued desk caller must eventually be served (got ' + r.status + ')');
+      assert.equal(r.body && r.body.ok, true, 'desk result must be ok');
+    }
+    assert.equal(searchCalls, 6, 'six DISTINCT windows must run six DISTINCT live syncs (no false coalescing), got ' + searchCalls);
+    const cap = R.deskSyncGate.limit;
+    assert.ok(maxInflight <= cap, 'at most ' + cap + ' desk syncs may execute at once — the rest must queue (observed ' + maxInflight + ')');
+    assert.ok(maxInflight >= Math.min(2, cap), 'the gate must still parallelize up to the cap (observed ' + maxInflight + ')');
+    await settleGate(R.deskSyncGate);
+    assert.equal(R.deskSyncGate.active, 0, 'desk gate must be idle after all syncs');
+    assert.equal(R.deskSyncGate.queued(), 0, 'no callers left queued');
+    assert.equal(R.deskInFlight.size, 0, 'no zombie desk flights after completion');
+  } finally {
+    restoreSearchRoute(saved);
+    await settleGate(R.deskSyncGate);
+  }
+}
+
+/* ── 5n. desk gate: no free slot → fast 503, flight freed ────────────── */
+async function testDeskGateTimeoutFastFail() {
+  console.log('\n[5n] Desk sync gate — no free slot → fast 503 + Retry-After + busy, flight freed (no zombie)');
+  resetState(); seedStandardWorld(); await R.setEnforceFlag(false);
+  const saved = saveSearchRoute();
+  const origWait = R.deskSyncGate.waitMs;
+  const defers: Array<() => void> = [];
+  let hangCount = 0;
+  const fromC = tsStamp(21), toC = tsStamp(22);
+  const keyC = DESK_CACHE_KEY + ':anon:LOG:' + fromC + '..' + toC;
+  try {
+    R.deskSyncGate.waitMs = 250;
+    upstream.routes.set(SEARCH_ROUTE_KEY, async () => {
+      hangCount++;
+      if (hangCount <= 2) await new Promise<void>((r) => defers.push(r));  /* hold both slots */
+      return { status: 200, json: { issues: [], total: 0, isLast: true } };
+    });
+    const holdA = handlerUrl(deskQ(tsStamp(1), tsStamp(11)));   /* occupies slot 1 */
+    const holdB = handlerUrl(deskQ(tsStamp(2), tsStamp(12)));   /* occupies slot 2 */
+    for (let i = 0; i < 100 && R.deskSyncGate.active < 2; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(R.deskSyncGate.active, 2, 'both desk slots must be held before the third caller fires');
+    const ff = failFastGuard(5000, 'third desk caller did not fail fast — gate timeout not enforced');
+    const t0 = Date.now();
+    const resC = await Promise.race([handlerUrl(deskQ(fromC, toC)), ff.guard]) as Response;
+    ff.cancel();
+    const waited = Date.now() - t0;
+    assert.equal(resC.status, 503, 'no free slot → 503 (got ' + resC.status + ')');
+    assert.equal(resC.headers.get('retry-after'), '10', 'the 503 must carry Retry-After: 10');
+    const bodyC = await resC.json() as any;
+    assert.equal(bodyC.busy, true, 'the 503 body must be explicit about busyness');
+    assert.equal(bodyC.error, 'Jira sync is busy — please retry shortly', 'the error text must be diagnosable');
+    assert.ok(waited < 4000, 'the refusal must be fast (waited ' + waited + 'ms), never a pile-up');
+    assert.equal(R.deskInFlight.has(keyC), false, 'the refused caller must not leave a zombie flight for its key');
+    for (const d of defers) d();   /* Jira finally answers for the two holders */
+    const [ra, rb] = await Promise.all([holdA, holdB]);
+    assert.equal(ra.status, 200, 'slot holder A must complete normally once Jira answers');
+    assert.equal(rb.status, 200, 'slot holder B must complete normally once Jira answers');
+    await settleGate(R.deskSyncGate);
+    assert.equal(R.deskSyncGate.active, 0, 'desk gate fully released');
+    assert.equal(R.deskInFlight.size, 0, 'no zombie desk flights at rest');
+  } finally {
+    restoreSearchRoute(saved);
+    R.deskSyncGate.waitMs = origWait;
+    for (const d of defers) d();
+    await settleGate(R.deskSyncGate);
+  }
+}
+
+/* ── 5o. board gate: distinct-key syncs capped + fast-fail contract ──── */
+async function testBoardGate() {
+  console.log('\n[5o] Board sync gate — concurrent distinct-key syncs capped; busy caller gets the 503 contract');
+  resetState(); seedStandardWorld(); await R.setEnforceFlag(false);
+  const saved = saveSearchRoute();
+  const origLimit = R.boardSyncGate.limit, origWait = R.boardSyncGate.waitMs;
+  let inflight = 0, maxInflight = 0;
+  /* fresh=1 in phase 2: phase 1 populated the board cache (TTL 10 min) and a
+     fresh cache hit returns 200 WITHOUT ever reaching the sync gate. */
+  const boardQ = (mode: string, fresh?: boolean) =>
+    '?cmd=board&bid=42&mode=' + mode + '&domain=test.atlassian.net' + (fresh ? '&fresh=1' : '');
+  /* phase 2 needs the slot held INDEFINITELY (a 100 ms sleep would free it
+     before the second caller even arrives) — the holder parks inside its
+     Jira call on a deferred resolver until the test releases it. */
+  let holdOpen = false;
+  const defers: (() => void)[] = [];
+  const releaseDefers = () => { holdOpen = false; while (defers.length) defers.shift()!(); };
+  try {
+    upstream.routes.set(SEARCH_ROUTE_KEY, async () => {
+      inflight++;
+      if (inflight > maxInflight) maxInflight = inflight;
+      if (holdOpen) await new Promise<void>((r) => defers.push(r));
+      else await new Promise((r) => setTimeout(r, 100));
+      inflight--;
+      return { status: 200, json: { issues: [], total: 0, isLast: true } };
+    });
+    /* 3 light + 3 full → distinct boardKeys → several live syncs at once */
+    const callers = ['light', 'full', 'light', 'full', 'light', 'full'].map((m) =>
+      handlerUrl(boardQ(m)).then(async (res) => ({ status: res.status, body: await res.json() as any })));
+    const results = await Promise.all(callers);
+    for (const r of results) {
+      assert.equal(r.status, 200, 'board caller must be served (got ' + r.status + ')');
+      assert.equal(r.body && r.body.ok, true, 'board result must be ok');
+    }
+    const cap = R.boardSyncGate.limit;
+    assert.ok(maxInflight <= cap, 'at most ' + cap + ' board syncs may execute at once (observed ' + maxInflight + ')');
+    await settleGate(R.boardSyncGate);
+    assert.equal(R.boardSyncGate.active, 0, 'board gate must be idle after all syncs');
+
+    /* HTTP wiring of the fast-fail: shrink the gate to ONE slot → the
+       second DISTINCT board sync must get the exact 503 + Retry-After +
+       {busy:true} contract instead of piling up. */
+    R.boardSyncGate.limit = 1; R.boardSyncGate.waitMs = 200;
+    holdOpen = true;
+    const q1 = handlerUrl(boardQ('light', true));
+    for (let i = 0; i < 100 && R.boardSyncGate.active < 1; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(R.boardSyncGate.active, 1, 'the first board sync must hold the single slot');
+    const ff = failFastGuard(5000, 'second board caller did not fail fast — gate timeout not enforced');
+    const res2 = await Promise.race([handlerUrl(boardQ('full', true)), ff.guard]) as Response;
+    ff.cancel();
+    assert.equal(res2.status, 503, 'board sync with no free slot → 503 (got ' + res2.status + ')');
+    assert.equal(res2.headers.get('retry-after'), '10', 'the board 503 must carry Retry-After: 10');
+    const body2 = await res2.json() as any;
+    assert.equal(body2.busy, true, 'the board 503 body must be explicit about busyness');
+    assert.equal(body2.error, 'Jira sync is busy — please retry shortly', 'the board error text must be diagnosable');
+    releaseDefers();
+    const r1 = await q1;
+    assert.equal(r1.status, 200, 'the slot holder must complete normally');
+  } finally {
+    releaseDefers();
+    restoreSearchRoute(saved);
+    R.boardSyncGate.limit = origLimit; R.boardSyncGate.waitMs = origWait;
+    await settleGate(R.boardSyncGate);
+  }
+}
+
+/* ── 5p. mixed stress burst: bounded, no zombies, everyone answered ──── */
+async function testOomStress() {
+  console.log('\n[5p] OOM stress — 16 desk windows + 8 board calls at once: bounded load, zero zombies');
+  resetState(); seedStandardWorld(); await R.setEnforceFlag(false);
+  const saved = saveSearchRoute();
+  let inflight = 0, maxInflight = 0;
+  try {
+    upstream.routes.set(SEARCH_ROUTE_KEY, async () => {
+      inflight++;
+      if (inflight > maxInflight) maxInflight = inflight;
+      await new Promise((r) => setTimeout(r, 25));
+      inflight--;
+      return { status: 200, json: { issues: [], total: 0, isLast: true } };
+    });
+    const callers: Promise<{ status: number; body: any }>[] = [];
+    for (let d = 1; d <= 16; d++) {
+      callers.push(handlerUrl(deskQ(tsStamp(d), tsStamp(d + 12))).then(async (res) => ({
+        status: res.status, body: await res.json() as any,
+      })));
+    }
+    for (let b = 0; b < 8; b++) {
+      const mode = b % 2 === 0 ? 'light' : 'full';
+      callers.push(handlerUrl('?cmd=board&bid=42&mode=' + mode + '&domain=test.atlassian.net').then(async (res) => ({
+        status: res.status, body: await res.json() as any,
+      })));
+    }
+    const results = await Promise.all(callers);
+    const bad = results.filter((r) => r.status !== 200);
+    assert.equal(bad.length, 0, 'every caller must get a definitive 200 under stress (non-200: '
+      + bad.map((b) => b.status).join(',') + ')');
+    const cap = R.deskSyncGate.limit + R.boardSyncGate.limit;
+    assert.ok(maxInflight <= cap, 'Jira page loads must stay within desk+board gate caps (max ' + maxInflight + ' > ' + cap + ')');
+    const jira = upstream.jiraCalls().length;
+    assert.ok(jira > 0 && jira < 250, 'Jira call count must stay bounded (got ' + jira + ') — no runaway pagination/retry loops');
+    await settleGate(R.deskSyncGate); await settleGate(R.boardSyncGate);
+    assert.equal(R.deskSyncGate.active, 0, 'desk gate idle after the burst');
+    assert.equal(R.boardSyncGate.active, 0, 'board gate idle after the burst');
+    assert.equal(R.deskInFlight.size, 0, 'no zombie desk flights after the burst');
+  } finally {
+    restoreSearchRoute(saved);
+    await settleGate(R.deskSyncGate); await settleGate(R.boardSyncGate);
+  }
+}
+
+/* ── 5q. static: capped parses, streaming respond(), gates wired ─────── */
+function stripJsComments(src: string): string {
+  return src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:])\/\/.*/g, '$1');
+}
+async function testStaticCappedParses() {
+  console.log('\n[5q] Static — every upstream parse capped, respond() streams, gates wired');
+  const dk = readFileSync(join(ROOT, 'cors-relay-node', 'desk.ts'), 'utf8');
+  const rs = readFileSync(join(ROOT, 'cors-relay-node', 'relay-source.ts'), 'utf8');
+  const sv = readFileSync(join(ROOT, 'cors-relay-node', 'server.ts'), 'utf8');
+
+  /* every upstream body read goes through the capped readers */
+  assert.ok((dk.match(/readJsonCapped\(/g) || []).length >= 7,
+    'desk.ts must parse every upstream body through the capped reader');
+  assert.ok((rs.match(/readJsonCapped\(/g) || []).length >= 11,
+    'relay-source.ts must parse every upstream body through the capped reader');
+  assert.ok((rs.match(/readTextCapped\(/g) || []).length >= 1,
+    'relay-source.ts error-path text reads must be capped too');
+
+  /* no bare response .json()/.text()/.arrayBuffer() anywhere in the relay */
+  const dkJson = dk.match(/[\w$.]+\.json\(\)/g) || [];
+  assert.equal(dkJson.length, 0, 'desk.ts must never call .json() bare (found: ' + dkJson.join(',') + ')');
+  const dkText = dk.match(/[\w$.]+\.text\(\)/g) || [];
+  assert.equal(dkText.length, 0, 'desk.ts must never call .text() bare (found: ' + dkText.join(',') + ')');
+  const rsJson = (rs.match(/[\w$.]+\.json\(\)/g) || []).filter((s) => s !== 'request.json()');
+  assert.equal(rsJson.length, 0, 'relay-source.ts must never parse a RESPONSE body bare (found: ' + rsJson.join(',') + ')');
+  const rsText = (rs.match(/[\w$.]+\.text\(\)/g) || []).filter((s) => s !== 'request.text()');
+  assert.equal(rsText.length, 0, 'relay-source.ts must have no bare response .text() (found: ' + rsText.join(',') + ')');
+  const rsAb = (rs.match(/[\w$.]+\.arrayBuffer\(\)/g) || []).filter((s) => s !== 'request.arrayBuffer()');
+  assert.equal(rsAb.length, 0, 'relay-source.ts must never buffer a response body (found: ' + rsAb.join(',') + ')');
+
+  /* respond() streams — no whole-body buffering in the node server */
+  const svCode = stripJsComments(sv);
+  assert.ok(svCode.includes('Readable.fromWeb'), 'server.ts must stream the handler body (Readable.fromWeb)');
+  assert.ok(svCode.includes('pipeline('), 'server.ts must stream via pipeline()');
+  assert.ok(!/\.arrayBuffer\(\)/.test(svCode), 'server.ts must not buffer whole upstream bodies');
+  assert.ok(!svCode.includes('.json()'), 'server.ts must not parse response bodies');
+
+  /* cache reads single-flight; live syncs run under the process-wide gates */
+  assert.ok(dk.includes("singleFlightRead('deskread:"), 'desk cache reads must single-flight');
+  assert.ok(rs.includes("singleFlightRead('boardread:"), 'board cache reads must single-flight');
+  assert.ok(dk.includes('deskSyncRun('), 'the desk live sync must run under the desk gate');
+  assert.ok(rs.includes('boardSyncRun('), 'the board live sync must run under the board gate');
+}
+
+/* ── 5r. real node:http server: respond() streams end-to-end ─────────── */
+async function testStreamingRespondSmoke() {
+  console.log('\n[5r] Real Node server smoke — respond() streams listener → relayFetch → pipeline → socket');
+  const { spawn } = await import('node:child_process');
+  const nodeHttp = await import('node:http');
+  const dataDir = mkdtempSync(join(tmpdir(), 'jirapulse-smoke-'));
+  const port = 33000 + Math.floor(Math.random() * 20000);
+  /* initRelay early-returns on a second call in-process → run the REAL
+     server in a child process with its own JSON-file store. */
+  const childSrc =
+    'const { startServer } = await import(' + JSON.stringify(pathToFileURL(join(ROOT, 'cors-relay-node', 'server.ts')).href) + ');\n' +
+    'await startServer({ dataDir: process.env.JP_SMOKE_DATA, port: Number(process.env.JP_SMOKE_PORT), bindIp: "127.0.0.1" });\n';
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', childSrc], {
+    env: { ...process.env, JP_SMOKE_DATA: dataDir, JP_SMOKE_PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let errOut = '';
+  child.stderr.on('data', (c: Buffer) => { errOut += String(c); });
+  const getBody = (p: string) => new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = nodeHttp.get({ host: '127.0.0.1', port, path: p, timeout: 3000 }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('smoke request timeout ' + p)); });
+    req.on('error', reject);
+  });
+  try {
+    let health: { status: number; text: string } | null = null;
+    let lastErr: any = null;
+    for (let i = 0; i < 150 && (!health || health.status !== 200); i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      try { health = await getBody('/healthz'); } catch (e) { lastErr = e; }
+    }
+    assert.ok(health && health.status === 200 && health.text === 'ok',
+      'real server /healthz must answer 200 ok (last=' + (health && health.status) + ' err=' + (lastErr && String(lastErr)) + ' stderr=' + errOut.slice(0, 300) + ')');
+    const ready = await getBody('/readyz');
+    assert.equal(ready.status, 200, 'real server /readyz must be 200 (file store pings)');
+    const ping = await getBody('/api/?cmd=ping');
+    assert.equal(ping.status, 200, 'relay ping through the real node:http pipeline must be 200');
+    const pingBody = JSON.parse(ping.text);
+    assert.equal(pingBody.ok, true, 'ping body must be { ok: true } — streamed through respond()/pipeline() intact');
+    assert.equal(typeof pingBody.ts, 'number', 'ping ts must be present');
+  } finally {
+    try { child.kill(); } catch { /* noop */ }
+    await new Promise((r) => setTimeout(r, 200));
+    try { rmSync(dataDir, { recursive: true, force: true }); } catch { /* noop */ }
+  }
+}
+
 /* ── runner ──────────────────────────────────────────────────────────── */
 console.log('JiraPulse relay security test suite (18 Nov reassessment + 30 Nov follow-up)');
 await test('Phase 1.1 — Regression A: anonymous issue detail field injection', testPhase11);
@@ -1897,6 +2239,12 @@ await test('k8s backend — Node server: third-party-free, real smoke, store, em
 await test('multi-replica safety — atomic updates, exact limits, config epoch', testMultiReplica);
 await test('Valkey store contract (opt-in)', testValkeyStore);
 await test('node --check on all shipped bundles', testSyntax);
+await test('OOM hardening r2 — desk sync gate caps concurrent distinct-window syncs', testDeskGateConcurrencyCap);
+await test('OOM hardening r2 — desk gate timeout fast-fails with 503 busy and frees the flight', testDeskGateTimeoutFastFail);
+await test('OOM hardening r2 — board sync gate caps syncs and fast-fails with the busy contract', testBoardGate);
+await test('OOM hardening r2 — mixed stress burst stays bounded with zero zombies', testOomStress);
+await test('OOM hardening r2 — static: capped parses, streaming respond, gates wired', testStaticCappedParses);
+await test('OOM hardening r2 — real node:http server streams through respond()', testStreamingRespondSmoke);
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
 if (failures.length) {
   console.log('failed: ' + failures.join(' | '));

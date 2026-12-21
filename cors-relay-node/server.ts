@@ -30,6 +30,8 @@
                                process is not draining */
 
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import * as path5 from "node:path";
 import { fileURLToPath } from "node:url";
 import { bindBlob, bindStoreFromEnv, closeStore, seedAdminToken, seedJiraCreds, storeKind, storePing } from "./blob.ts";
@@ -57,7 +59,13 @@ function toRequest(endpoint: string, req: IncomingMessage, body: Buffer | null):
   return new Request(endpoint + (req.url || '/'), init);
 }
 
-/* binary-safe: attachment content proxied from Jira is not UTF-8 text */
+/* binary-safe AND memory-safe (OOM hardening, 21 Dec): stream the handler's
+   body straight into the socket. Buffering the whole body first
+   (resp.arrayBuffer()) meant every proxied attachment — or N concurrent
+   ones — materialized ENTIRELY on the heap before the first byte left the
+   process; under a burst that alone could exceed the pod's budget with
+   nothing else even running. Bodies now flow chunk by chunk; only a
+   body-less response (204/304/HEAD) ends directly. */
 async function respond(res: ServerResponse, resp: Response): Promise<void> {
   const headers: Record<string, string | string[]> = {};
   resp.headers.forEach((v, k) => {
@@ -66,9 +74,16 @@ async function respond(res: ServerResponse, resp: Response): Promise<void> {
     else if (Array.isArray(arr)) arr.push(v);
     else headers[k] = [arr, v];
   });
-  const bytes = Buffer.from(await resp.arrayBuffer());
   res.writeHead(resp.status, resp.statusText, headers);
-  res.end(bytes.length ? bytes : undefined);
+  const body = resp.body;
+  if (!body) { res.end(); return; }
+  try {
+    await pipeline(Readable.fromWeb(body as any), res);
+  } catch {
+    /* client went away or the source aborted mid-stream — the socket is
+       already half-dead; there is nothing meaningful left to send */
+    try { res.destroy(); } catch { /* already destroyed */ }
+  }
 }
 
 /* the whole backend: one fetch(Request) → Response call */

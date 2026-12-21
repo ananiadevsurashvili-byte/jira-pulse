@@ -19,6 +19,9 @@ import {
   commentIsPublic,
   json,
   readJsonCapped,
+  singleFlightRead,
+  makeSyncGate,
+  SyncGateTimeout,
 } from "./shared.ts";
 import { anonSessionGate } from "./auth.ts";
 
@@ -72,6 +75,18 @@ function deskFlightExpiry(key: string): ReturnType<typeof setTimeout> {
 const DESK_STALE_MAX_MS = 4 * 60 * 60 * 1000;
 const DESK_BG_MAX_MS = 240_000;
 const deskBgBusy = new Set<string>();
+/* ── global desk live-sync gate (OOM hardening, 21 Dec) ────────────────
+   One audited implementation in shared.ts (makeSyncGate) serves BOTH the
+   desk and the board sync families — the same different-key stampede is
+   possible on either side. Rationale lives there: never-OOM beats
+   always-fast; a caller that cannot get a slot inside the wait budget
+   fails FAST (SyncGateTimeout → 503 + Retry-After) instead of stacking
+   another multi-page download on the heap. The gate covers cache-miss
+   syncs AND background refreshes; same-key joiners ride the single-flight
+   map above and are not charged a slot of their own. */
+export const { gate: deskSyncGate, run: deskSyncRun } = makeSyncGate(
+  'desk', 2, 45_000, 'JP_DESK_SYNC_MAX_CONCURRENT', 'JP_DESK_SYNC_WAIT_MS');
+
 /* ADF (Atlassian Document Format) body → plain text, one line per block.
    media/mediaInline/mediaSingle nodes emit the SAME " 📷 " marker the
    in-app renderer (jpAdfText) emits, so the desk-payload path can paint
@@ -210,7 +225,9 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
      ~40-page Jira sync again — anonymous reads only */
   if (!hadViewerAuth && !forceFresh) {
     try {
-      const cached = await blob.getJSON(deskKey) as any;
+      /* single-flight read: concurrent hits of the SAME key share one
+         store round-trip + one JSON.parse (see shared.ts) */
+      const cached = await singleFlightRead('deskread:' + deskKey, () => blob.getJSON(deskKey)) as any;
       if (cached && cached.data && cached.ts) {
         const age = Date.now() - cached.ts;
         if (age < DESK_CACHE_TTL) {
@@ -340,7 +357,8 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
   try {
     const fResp = await get('/rest/api/3/field');
     if (fResp.ok) {
-      const catalog: any[] = await fResp.json();
+      const got = await readJsonCapped(fResp, UPSTREAM_PAGE_BYTES);
+      const catalog: any[] = got && !got.capped && Array.isArray(got.data) ? got.data : [];
       if (!slaRespFieldId) {
         const fr = catalog.find((f) => f && f.custom && /^time to first response$/i.test(f.name || ''));
         if (fr?.id) slaRespFieldId = String(fr.id);
@@ -608,7 +626,26 @@ export async function handleDeskCmd(u: URL, request: Request): Promise<Response>
   const periodJql = periodParts.length ? ' AND ' + periodParts.join(' AND ') : '';
 
   const jql = `project in ("${project}") AND (labels is EMPTY OR labels NOT IN ("${DESK_EXCLUDE_LABEL}"))${periodJql} ORDER BY created DESC`;
-  const issues = await searchJql(jql);
+  /* ── global live-sync gate: the multi-page Jira download (the memory-
+     heavy part) runs under the process-wide concurrency cap. A caller
+     that cannot get a slot within deskSyncGate.waitMs fails FAST with
+     503 + Retry-After instead of stacking another full download —
+     memory first, throughput second (OOM hardening, 21 Dec). */
+  let issues: any[] | null = null;
+  try {
+    issues = await deskSyncRun(() => searchJql(jql));
+  } catch (e) {
+    if (e instanceof SyncGateTimeout) {
+      /* free the herd: followers must not wait on a sync that never started */
+      if (flight) {
+        deskInFlight.delete(deskKey);
+        flight.fail(new Error('desk sync busy'));
+        flight = null;
+      }
+      return json({ error: 'Jira sync is busy — please retry shortly', busy: true }, 503, { 'Retry-After': '10' });
+    }
+    /* any other unexpected error → the standard failure path below */
+  }
   if (!issues) {
     /* free the herd: followers must not wait on a dead sync */
     if (flight) {
@@ -742,7 +779,14 @@ export async function handleDeskAttachCmd(u: URL, request: Request): Promise<Res
   if (!resp.ok) {
     return json({ error: `Jira fetch failed (HTTP ${resp.status})` }, resp.status === 404 ? 404 : 502);
   }
-  const issue = await resp.json();
+  /* capped parse (OOM hardening, 21 Dec): a single issue carrying a full
+     comment thread + attachment ADF can still be multi-MB — never trust
+     upstream size, even for the one-issue lookups */
+  const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
+  if (!got || got.capped || !got.data) {
+    return json({ error: 'unexpected upstream payload' }, 502);
+  }
+  const issue = got.data;
   const f = issue?.fields || {};
 
   /* Phase 3.3 (18 Nov review): anonymous reads must clear the SAME
@@ -1037,7 +1081,11 @@ export async function handleDeskSlaCmd(u: URL, request: Request): Promise<Respon
       const chk = await fetch(base + '/rest/api/3/issue/' + encodeURIComponent(key) +
         '?fields=security,labels,issuetype,project', { method: 'GET', headers: jh, redirect: 'follow', signal: AbortSignal.timeout(30_000) });
       if (!chk.ok) deny = 'issue could not be verified for anonymous access';
-      else deny = anonIssueAllowed((await chk.json())?.fields, await deskProjects());
+      else {
+        const got = await readJsonCapped(chk, UPSTREAM_PAGE_BYTES);
+        if (!got || got.capped || !got.data) deny = 'issue could not be verified for anonymous access';
+        else deny = anonIssueAllowed(got.data?.fields, await deskProjects());
+      }
     } catch {
       deny = 'issue could not be verified for anonymous access';
     }
@@ -1061,8 +1109,9 @@ export async function handleDeskSlaCmd(u: URL, request: Request): Promise<Respon
       signal: AbortSignal.timeout(30_000),   /* Phase 4.1: no upstream hang */
     });
     if (r1.ok) {
-      const issue = await r1.json();
-      const aspects = deskSlaAspectsFromIssue(issue);
+      const got = await readJsonCapped(r1, UPSTREAM_PAGE_BYTES);
+      const issue = got && !got.capped ? got.data : null;
+      const aspects = issue ? deskSlaAspectsFromIssue(issue) : null;
       if (aspects && (aspects.resp || aspects.res)) {
         best = { resp: aspects.resp, res: aspects.res };
         source = 'issue-field';
@@ -1077,7 +1126,8 @@ export async function handleDeskSlaCmd(u: URL, request: Request): Promise<Respon
       signal: AbortSignal.timeout(30_000),   /* Phase 4.1: no upstream hang */
     });
     if (r2.ok) {
-      const j = await r2.json();
+      const got = await readJsonCapped(r2, UPSTREAM_PAGE_BYTES);
+      const j = got && !got.capped ? got.data : null;
       const aspects = deskSlaFromSde(j?.values);
       if (aspects && (aspects.resp || aspects.res)) {
         best = best

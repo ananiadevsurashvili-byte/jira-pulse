@@ -25,7 +25,7 @@ function loadSource(name: string): string {
   src = src.replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
   /* strip top-level export keywords (keep `export default handler` handled
      by the caller via dropDefaultExport) */
-  src = src.replace(/^export\s+(?=(const|let|var|function|async|type|class))/gm, '');
+  src = src.replace(/^export\s+(?=(const|let|var|function|async|type|class|interface|declare))/gm, '');
   return src;
 }
 
@@ -71,6 +71,8 @@ combinedParts[combinedParts.length - 1] =
   '  CREDS_KEY, PUB_KEY, DESK_PROJECTS, DESK_EXTRA_KEY, ORG_EMAIL_DOMAIN,\n' +
   '  SESSIONS_KEY, EMAIL_CODES_KEY, ENFORCE_KEY, handleLgPing, RL_GLOBAL_KEY, ADMIN_KEY,\n' +
   '  MAIL_CONFIG_KEY, readMailConfig, saveMailConfig, mailConfigComplete,\n' +
+  '  deskSyncGate, deskSyncRun, boardSyncGate, boardSyncRun, SyncGateTimeout,\n' +
+  '  readTextCapped, singleFlightRead, deskInFlight,\n' +
   '};\n';
 
 const OUT = join(HERE, '_combined.ts');

@@ -38,7 +38,8 @@
 import { blob } from "./blob.ts";
 import {
   CORS_HEADERS, CREDS_KEY, DESK_EXTRA_KEY, DESK_PROJECTS, ORG_EMAIL_DOMAIN, json,
-  UPSTREAM_PAGE_BYTES, anonIssueAllowed, commentIsPublic, readJsonCapped, sha256Hex,
+  SyncGateTimeout, UPSTREAM_PAGE_BYTES, anonIssueAllowed, commentIsPublic,
+  makeSyncGate, readJsonCapped, readTextCapped, sha256Hex, singleFlightRead,
 } from "./shared.ts";
 import { deskProjects, handleDeskAttachCmd, handleDeskCmd, handleDeskSlaCmd, resetDeskProjectsCache } from "./desk.ts";
 import {
@@ -72,6 +73,14 @@ const BOARD_CACHE_KEY = "jirapulse_board_cache_v2";
    of N+1 synchronous requests a master-all load produces into one chain
    per board per window. */
 const BOARD_CACHE_TTL = 10 * 60 * 1000;
+/* ── global board live-sync gate (OOM hardening, 21 Dec) ───────────────
+   Same factory + same rationale as the desk gate (desk.ts): N viewers
+   opening N different boards/windows must never run N parallel multi-
+   page downloads. Board pages are slimmer (no comment threads), so its
+   own budget of 2 live syncs per process is enough. On gate timeout the
+   caller answers 503 + Retry-After instead of stacking memory. */
+export const { gate: boardSyncGate, run: boardSyncRun } = makeSyncGate(
+  'board', 2, 45_000, 'JP_BOARD_SYNC_MAX_CONCURRENT', 'JP_BOARD_SYNC_WAIT_MS');
 
 /* "Change Request Complexity" custom-field id: Jira instance-bound but
    effectively static, so the expensive /rest/api/3/field catalog scan
@@ -702,7 +711,9 @@ async function handleBoardCmd(u: URL, request: Request): Promise<Response> {
   const boardKey = `${BOARD_CACHE_KEY}:anon:${domain.replace(/^https:\/\//i, '').toLowerCase()}:${bid}:${mode}`;
   if (!hadViewerAuth && !forceFresh) {
     try {
-      const cached = await blob.getJSON(boardKey) as any;
+      /* single-flight read (OOM hardening, 21 Dec): concurrent hits of the
+         SAME board key share one store round-trip + one JSON.parse burst */
+      const cached = await singleFlightRead('boardread:' + boardKey, () => blob.getJSON(boardKey)) as any;
       if (cached && cached.data && cached.ts && Date.now() - cached.ts < BOARD_CACHE_TTL) {
         return json({ ...cached.data, cached: true, cacheAge: Date.now() - cached.ts });
       }
@@ -721,24 +732,34 @@ async function handleBoardCmd(u: URL, request: Request): Promise<Response> {
        wave instead of a separate serial wait afterwards */
     (async () => {
       let fid: string | null = null;
-      try { fid = (await cfgResp?.json())?.filter?.id || null; } catch { /* ignore */ }
+      try {
+        const cfg = cfgResp ? await readJsonCapped(cfgResp, UPSTREAM_PAGE_BYTES) : null;
+        fid = (cfg && !cfg.capped ? cfg.data?.filter?.id : null) || null;
+      } catch { /* ignore */ }
       if (!fid) return '';
       try {
         const fResp = await get(`/rest/api/3/filter/${fid}`);
-        if (fResp.ok) return (await fResp.json())?.jql || '';
+        if (fResp.ok) {
+          const got = await readJsonCapped(fResp, UPSTREAM_PAGE_BYTES);
+          return (got && !got.capped ? got.data?.jql : null) || '';
+        }
       } catch { /* ignore */ }
       return '';
     })(),
   ]);
   let projectKeys: string[] = [];
   try {
-    const pj = await projectsResp?.json();
+    /* capped parses (OOM hardening, 21 Dec): every upstream body is
+       untrusted regardless of endpoint — even "small" config endpoints */
+    const got = projectsResp ? await readJsonCapped(projectsResp, UPSTREAM_PAGE_BYTES) : null;
+    const pj = got && !got.capped ? got.data : null;
     const vals = pj?.values || pj || [];
     if (Array.isArray(vals)) projectKeys = vals.map((p: any) => p.key).filter(Boolean);
   } catch { /* ignore */ }
   if (!projectKeys.length) {
     try {
-      const loc = (await boardResp?.json())?.location;
+      const bgot = boardResp ? await readJsonCapped(boardResp, UPSTREAM_PAGE_BYTES) : null;
+      const loc = bgot && !bgot.capped ? bgot.data?.location : null;
       if (loc?.projectKey) projectKeys = [loc.projectKey];
     } catch { /* ignore */ }
   }
@@ -768,7 +789,9 @@ async function handleBoardCmd(u: URL, request: Request): Promise<Response> {
     try {
       const fResp = await get('/rest/api/3/field');
       if (fResp.ok) {
-        const catalog: any[] = await fResp.json();
+        /* capped parse (OOM hardening, 21 Dec) — same as the desk side */
+        const got = await readJsonCapped(fResp, UPSTREAM_PAGE_BYTES);
+        const catalog: any[] = got && !got.capped && Array.isArray(got.data) ? got.data : [];
         const wanted = catalog.find((f) => f && f.custom && /change request complexity/i.test(f.name || ''))
           || catalog.find((f) => f && f.custom && /complexity/i.test(f.name || ''));
         if (wanted?.id) {
@@ -847,19 +870,31 @@ async function handleBoardCmd(u: URL, request: Request): Promise<Response> {
     return out.slice(0, cap);
   }
 
+  /* every live download runs under the board gate (OOM hardening, 21 Dec):
+     at most boardSyncGate.limit concurrent syncs per process; a caller
+     that cannot get a slot inside the wait budget fails FAST instead of
+     stacking memory. searchJql/fetchBoardIssues return null on failure —
+     the ONLY throw here is the gate timeout → 503 + Retry-After. */
   let issues: any[] | null = null;
   let source = '';
-  if (projectKeys.length) {
-    issues = await searchJql(`project in (${projectKeys.map((k) => `"${k}"`).join(', ')}) ORDER BY created DESC`);
-    if (issues) source = 'projects-search';
-  }
-  if (!issues && filterJql) {
-    issues = await searchJql(filterJql);
-    if (issues) source = 'filter-search';
-  }
-  if (!issues) {
-    issues = await fetchBoardIssues();
-    if (issues) source = 'board-endpoint';
+  try {
+    if (projectKeys.length) {
+      issues = await boardSyncRun(() => searchJql(`project in (${projectKeys.map((k) => `"${k}"`).join(', ')}) ORDER BY created DESC`));
+      if (issues) source = 'projects-search';
+    }
+    if (!issues && filterJql) {
+      issues = await boardSyncRun(() => searchJql(filterJql));
+      if (issues) source = 'filter-search';
+    }
+    if (!issues) {
+      issues = await boardSyncRun(() => fetchBoardIssues());
+      if (issues) source = 'board-endpoint';
+    }
+  } catch (e) {
+    if (e instanceof SyncGateTimeout) {
+      return json({ error: 'Jira sync is busy — please retry shortly', busy: true }, 503, { 'Retry-After': '10' });
+    }
+    throw e;
   }
   if (!issues) return json({ error: 'could not load board issues from Jira' }, 502);
 
@@ -1080,14 +1115,16 @@ async function publishedProjects(force = false): Promise<Set<string>> {
         try {
           const pr = await fetch(`https://${base}/rest/agile/1.0/board/${bid}/project`, { headers: jh, redirect: 'follow', signal: AbortSignal.timeout(20_000) });
           if (pr.ok) {
-            const pj = await pr.json();
+            const pgot = await readJsonCapped(pr, UPSTREAM_PAGE_BYTES);
+            const pj = pgot && !pgot.capped ? pgot.data : null;
             const vals = pj?.values || (Array.isArray(pj) ? pj : []);
             const keys = (Array.isArray(vals) ? vals : []).map((p: any) => String(p?.key || '')).filter(Boolean);
             if (keys.length) return keys;
           }
           const br = await fetch(`https://${base}/rest/agile/1.0/board/${bid}`, { headers: jh, redirect: 'follow', signal: AbortSignal.timeout(20_000) });
           if (br.ok) {
-            const loc = (await br.json())?.location;
+            const bgot = await readJsonCapped(br, UPSTREAM_PAGE_BYTES);
+            const loc = bgot && !bgot.capped ? bgot.data?.location : null;
             return loc?.projectKey ? [String(loc.projectKey)] : [];
           }
         } catch { /* single-board failure → rebuild marked incomplete */ }
@@ -1248,15 +1285,20 @@ async function anonIssueGet(request: Request, targetUrl: URL, key: string): Prom
     return json({ error: 'Upstream fetch failed', detail: String(e) }, 502);
   }
   if (!resp.ok) {
-    const text = await resp.text().catch(() => '');
+    /* capped read (OOM hardening, 21 Dec): even the ERROR path never
+       materializes an unbounded upstream body — an oversize/mangled error
+       page simply becomes the generic JSON error */
+    const text = await readTextCapped(resp, UPSTREAM_PAGE_BYTES);
     return new Response(text || JSON.stringify({ error: `Jira responded with HTTP ${resp.status}` }), {
       status: resp.status,
       headers: { 'Content-Type': resp.headers.get('content-type') || 'application/json' },
     });
   }
-  const text = await resp.text();
-  let data: any;
-  try { data = JSON.parse(text); } catch { return json({ error: 'unexpected upstream payload' }, 502); }
+  /* capped parse (OOM hardening, 21 Dec): single-issue detail can carry a
+     full comment thread + description ADF — never trust upstream size */
+  const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
+  if (!got || got.capped || got.data == null) return json({ error: 'unexpected upstream payload' }, 502);
+  const data: any = got.data;
   /* centralized issue-level authorization (shared with the desk handlers):
      published-project allowlist + no security level + no desk-internal label */
   const deny = anonIssueAllowed(data?.fields, allowed);
@@ -1301,8 +1343,11 @@ async function anonAttachmentGet(request: Request, targetUrl: URL, jpKey: string
   if (!resp.ok) {
     return json({ error: `parent issue lookup failed (HTTP ${resp.status})` }, resp.status === 404 ? 404 : 502);
   }
-  let issue: any;
-  try { issue = await resp.json(); } catch { return json({ error: 'unexpected upstream payload' }, 502); }
+  /* capped parse (OOM hardening, 21 Dec): the parent-issue lookup gates the
+     attachment stream — its body is upstream-controlled, so cap it too */
+  const got = await readJsonCapped(resp, UPSTREAM_PAGE_BYTES);
+  if (!got || got.capped || !got.data) return json({ error: 'unexpected upstream payload' }, 502);
+  const issue: any = got.data;
   /* centralized issue-level authorization (same rule as anonIssueGet) */
   const deny = anonIssueAllowed(issue?.fields, allowed);
   if (deny) return json({ error: deny }, 403);

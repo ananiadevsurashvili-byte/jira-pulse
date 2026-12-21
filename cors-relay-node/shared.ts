@@ -58,10 +58,10 @@ export const CORS_HEADERS = {
   'Access-Control-Max-Age': '86400',
 };
 
-export function json(obj: unknown, status: number): Response {
+export function json(obj: unknown, status: number, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+    headers: { 'Content-Type': 'application/json', ...CORS_HEADERS, ...(extraHeaders || {}) },
   });
 }
 
@@ -151,6 +151,119 @@ export async function readJsonCapped(
   } catch {
     return null;
   }
+}
+
+/* bounded TEXT reader — same streaming discipline as readJsonCapped but
+   for non-JSON upstream bodies (Jira error pages, proxy HTML, …). The
+   caller only uses these bodies for diagnostics, so an oversize or
+   unreadable one is simply dropped (''). This keeps even the ERROR path
+   free of an unbounded resp.text() materialization. */
+export async function readTextCapped(resp: Response, maxBytes: number): Promise<string> {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    let step: any;
+    try { step = await reader.read(); }
+    catch {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      return '';
+    }
+    if (step.done) break;
+    total += step.value.byteLength;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      return '';
+    }
+    chunks.push(step.value);
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+  return new TextDecoder('utf-8').decode(buf);
+}
+
+/* single-flight cache READ (OOM hardening, 21 Dec): the WRITE side of the
+   shared caches is already coalesced (desk single-flight + bg-refresh
+   leases), but the READ side could still stampede — 60 viewers hitting the
+   same just-refreshed desk key meant 60 concurrent store round-trips and
+   60 concurrent JSON.parse bursts of the same multi-MB payload. Concurrent
+   reads of the SAME key now share ONE load: one store round-trip, one
+   parse, and every caller gets the same parsed object (callers never
+   mutate it — they only spread it into their response). */
+const singleFlightReads = new Map<string, Promise<any>>();
+export function singleFlightRead(key: string, load: () => Promise<any>): Promise<any> {
+  const existing = singleFlightReads.get(key);
+  if (existing) return existing;
+  const p = load().finally(() => { if (singleFlightReads.get(key) === p) singleFlightReads.delete(key); });
+  p.catch(() => { /* no unhandled rejection while nobody else has joined yet */ });
+  singleFlightReads.set(key, p);
+  return p;
+}
+
+/* ── global live-sync gate factory (OOM hardening, 21 Dec) ─────────────
+   The single-flight maps only coalesce IDENTICAL cache keys: N viewers
+   opening N different windows/boards would still run N parallel multi-
+   page downloads — the "lots of tasks loading at once" stampede that
+   OOM-killed both replicas. Throughput is explicitly NOT the priority:
+   NEVER OOM beats always-fast. Each sync family therefore gets a
+   process-wide gate that allows only gate.limit live syncs at a time;
+   everyone else waits a bounded gate.waitMs for a slot and fails FAST
+   (SyncGateTimeout → caller answers 503 + Retry-After) instead of
+   stacking more memory. The gate wraps ONLY the Jira download — never
+   the response — and releases the slot in a finally, so it can never
+   leak (even when the sync throws). Same-key joiners ride the
+   single-flight maps and are not charged a slot of their own. */
+export class SyncGateTimeout extends Error {
+  constructor(label: string) {
+    super(label + ' sync gate timeout');
+    this.name = 'SyncGateTimeout';
+  }
+}
+export interface SyncGateHandle {
+  gate: { limit: number; waitMs: number; active: number; queued(): number };
+  run: <T>(fn: () => Promise<T>) => Promise<T>;
+}
+export function makeSyncGate(
+  label: string,
+  defaultLimit: number,
+  defaultWaitMs: number,
+  envLimit: string,
+  envWait: string,
+): SyncGateHandle {
+  const queue: (() => void)[] = [];
+  const gate = {
+    limit: Math.max(1, Number(process.env[envLimit] || defaultLimit)),
+    waitMs: Number(process.env[envWait] || defaultWaitMs),
+    active: 0,
+    queued: (): number => queue.length,
+  };
+  const acquire = (): Promise<void> => {
+    if (gate.active < gate.limit) {
+      gate.active += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const entry = () => { clearTimeout(timer); gate.active += 1; resolve(); };
+      const timer = setTimeout(() => {
+        const i = queue.indexOf(entry);
+        if (i >= 0) queue.splice(i, 1);
+        reject(new SyncGateTimeout(label));
+      }, gate.waitMs);
+      queue.push(entry);
+    });
+  };
+  const release = (): void => {
+    gate.active = Math.max(0, gate.active - 1);
+    const next = queue.shift();
+    if (next) next();
+  };
+  const run = async <T>(fn: () => Promise<T>): Promise<T> => {
+    await acquire();
+    try { return await fn(); } finally { release(); }
+  };
+  return { gate, run };
 }
 
 /* One comment-visibility policy for every response backed by the stored
