@@ -125,9 +125,14 @@ verify_prod_desk:
       - master
   script:
     - export KUBECONFIG=/home/gitlab-runner/prodcluster/config
-    - POD=$(kubectl -n main get pods -o name | grep backend | head -n1 | cut -d/ -f2)
-    - IMG=$(kubectl -n main get pod "$POD" -o jsonpath='{.spec.containers[0].image}')
-    - echo "backend pod $POD runs image $IMG"
+    - kubectl get pods -A -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name' | grep -i jirapulse || true
+    - PODLINE=$(kubectl get pods -A -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name' | grep backend | head -n1 || true)
+    - NS=$(echo "$PODLINE" | awk '{print $1}')
+    - POD=$(echo "$PODLINE" | awk '{print $2}')
+    - echo "discovered podline [$PODLINE]"
+    - if [ -z "$POD" ]; then echo "no backend pod found - dumping all pods"; kubectl get pods -A; exit 1; fi
+    - IMG=$(kubectl -n "$NS" get pod "$POD" -o jsonpath='{.spec.containers[0].image}')
+    - echo "backend pod $POD in ns $NS runs image $IMG"
     - |
       cat > /tmp/probe.mjs <<'PROBE_EOF'
       import { mintSession } from "file:///app/auth.ts";
@@ -227,4 +232,4 @@ verify_prod_desk:
       }
       process.exit(failed ? 1 : 0);
       PROBE_EOF
-    - kubectl -n main exec -i "$POD" -- node --input-type=module < /tmp/probe.mjs
+    - kubectl -n "$NS" exec -i "$POD" -- node --input-type=module < /tmp/probe.mjs
